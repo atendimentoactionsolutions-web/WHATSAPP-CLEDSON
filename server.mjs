@@ -18,6 +18,7 @@ import QRCode from "qrcode";
 import { DeliveryStore } from "./delivery-store.mjs";
 import { reliableSend } from "./reliable-send.mjs";
 import { createRetryGuardCache, createNoopPlaceholderCache, attachBaileysStabilityGuard } from "./baileys-stability-guard.mjs";
+import { checkGroupSendPermission } from "./group-send-guard.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SESSION_DIR = path.join(__dirname, ".wa-session");
@@ -184,6 +185,7 @@ let campaignState = {
   totalGroups: 0,
   sentCount: 0,
   failedCount: 0,
+  skippedCount: 0,
   currentGroupName: null,
   currentAdName: null,
   nextActionInSec: 0,
@@ -406,6 +408,7 @@ function saveCampaignQueue() {
   if (!campaignQueue) return;
   campaignQueue.sentCount = campaignState.sentCount;
   campaignQueue.failedCount = campaignState.failedCount;
+  campaignQueue.skippedCount = campaignState.skippedCount || 0;
   campaignQueue.logs = (campaignState.logs || []).slice(0, 60);
   campaignQueue.isPaused = !!campaignState.isPaused;
   campaignQueue.safetyReason = campaignState.safetyReason || null;
@@ -470,6 +473,7 @@ let resumeInProgress = false;
     campaignState.totalGroups = pending.orderedIds.length;
     campaignState.sentCount = Number(pending.sentCount) || 0;
     campaignState.failedCount = Number(pending.failedCount) || 0;
+    campaignState.skippedCount = Number(pending.skippedCount) || 0;
     campaignState.logs = Array.isArray(pending.logs) ? pending.logs : [];
     campaignState.statusText = `🔁 Disparo interrompido em ${campaignState.sentCount}/${campaignState.totalGroups}. Retomando automaticamente assim que o WhatsApp conectar...`;
     console.log(`📦 [DISPARO] Fila pendente encontrada (${pending.nextIndex}/${pending.orderedIds.length}). Será retomada ao conectar.`);
@@ -536,6 +540,7 @@ async function startHumanBroadcast({ targetGroupIds, source = "Painel Web", resu
     await refreshGroups().catch(() => {});
   }
   const groupMap = new Map(cachedGroups.map((g) => [g.id, g.subject]));
+  const groupObjMap = new Map(cachedGroups.map((g) => [g.id, g]));
 
   const orderedIds = resume
     ? [...resume.orderedIds]
@@ -554,6 +559,7 @@ async function startHumanBroadcast({ targetGroupIds, source = "Painel Web", resu
     totalGroups: orderedIds.length,
     sentCount: resume ? Number(resume.sentCount) || 0 : 0,
     failedCount: resume ? Number(resume.failedCount) || 0 : 0,
+    skippedCount: resume ? Number(resume.skippedCount) || 0 : 0,
     currentGroupName: null,
     currentAdName: null,
     nextActionInSec: 0,
@@ -639,6 +645,55 @@ async function startHumanBroadcast({ targetGroupIds, source = "Painel Web", resu
           abortedForConnection = true;
           addCampaignLog("Sistema", "WARN", `WhatsApp ficou desconectado por muito tempo. Disparo salvo no grupo ${i + 1}/${orderedIds.length} e será retomado ao reconectar.`);
           break;
+        }
+
+        // Verifica em tempo real se o grupo está fechado (somente admins) antes de tentar enviar.
+        // Se estiver fechado, pula imediatamente e NÃO enfileira para reenviar depois.
+        let groupPermission = { allowed: true, reason: null, meta: null };
+        for (let permAttempt = 1; permAttempt <= 2 && !campaignState.shouldStop; permAttempt++) {
+          try {
+            groupPermission = await checkGroupSendPermission({
+              socket: waSocket,
+              jid,
+              cachedGroup: groupObjMap.get(jid) || null,
+              isConnectionError,
+            });
+            break;
+          } catch (permErr) {
+            if (isConnectionError(permErr) && permAttempt < 2) {
+              await delay(2000);
+              const ok = await waitForConnection(900, ` • verificando "${groupName}"`);
+              if (!ok) {
+                abortedForConnection = true;
+                break;
+              }
+            } else if (isConnectionError(permErr)) {
+              abortedForConnection = true;
+              break;
+            } else {
+              break;
+            }
+          }
+        }
+        if (campaignState.shouldStop || abortedForConnection) break;
+
+        if (groupPermission.meta) {
+          const cachedObj = groupObjMap.get(jid);
+          if (cachedObj) {
+            cachedObj.announce = Boolean(groupPermission.meta.announce || groupPermission.meta.isCommunityAnnounce);
+            if (groupPermission.meta.subject) cachedObj.subject = groupPermission.meta.subject.trim();
+          }
+        }
+
+        if (!groupPermission.allowed) {
+          campaignState.skippedCount = (campaignState.skippedCount || 0) + 1;
+          addCampaignLog(groupName, "WARN", `${groupPermission.reason} (${i + 1}/${orderedIds.length})`);
+          console.log(`⏭️ [DISPARO PULADO ${i + 1}/${orderedIds.length}] ${groupName}: ${groupPermission.reason}`);
+          campaignQueue.nextIndex = i + 1;
+          campaignQueue.adIndex = adIndex;
+          saveCampaignQueue();
+          if (i < orderedIds.length - 1 && !campaignState.shouldStop) await delay(500);
+          continue;
         }
 
         // Até 3 tentativas por grupo quando o erro for de conexão
@@ -783,11 +838,12 @@ async function startHumanBroadcast({ targetGroupIds, source = "Painel Web", resu
       campaignState.finishedAt = new Date().toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo" });
 
       if (!campaignState.shouldStop) {
-        campaignState.statusText = `Envios encerrados: ${campaignState.sentCount} submetidos ao WhatsApp, ${campaignState.failedCount} erros de envio. Consulte as confirmações de recebimento.`;
+        const skippedNote = campaignState.skippedCount > 0 ? `, ${campaignState.skippedCount} fechado(s) pulado(s)` : "";
+        campaignState.statusText = `Envios encerrados: ${campaignState.sentCount} submetidos ao WhatsApp${skippedNote}, ${campaignState.failedCount} erros de envio. Consulte as confirmações de recebimento.`;
         addCampaignLog(
           "Sistema",
           "DONE",
-          `Finalizado: ${campaignState.sentCount} submissões, ${campaignState.failedCount} erros. Recebimento acompanhado separadamente.`
+          `Finalizado: ${campaignState.sentCount} submissões${skippedNote}, ${campaignState.failedCount} erros. Recebimento acompanhado separadamente.`
         );
       }
 
@@ -798,6 +854,7 @@ async function startHumanBroadcast({ targetGroupIds, source = "Painel Web", resu
         totalGroups: campaignState.totalGroups,
         sentCount: campaignState.sentCount,
         failedCount: campaignState.failedCount,
+        skippedCount: campaignState.skippedCount || 0,
         adsUsed: activeAds.map((a) => a.name),
         source,
       });
@@ -937,17 +994,20 @@ async function initWhatsApp(forceReset = false) {
         }
       });
 
-      // 3. Atualização de assunto/nome do grupo
+      // 3. Atualização de assunto/nome e status de grupo fechado (announce)
       sock.ev.on("groups.update", async (updates) => {
         try {
           if (!Array.isArray(updates)) return;
           for (const u of updates) {
-            if (u.id && u.subject) {
-              const existing = cachedGroups.find((g) => g.id === u.id);
-              if (existing) {
-                existing.subject = u.subject.trim();
-                cachedGroups.sort((a, b) => a.subject.localeCompare(b.subject, "pt-BR"));
-              }
+            if (!u.id) continue;
+            const existing = cachedGroups.find((g) => g.id === u.id);
+            if (!existing) continue;
+            if (u.subject) {
+              existing.subject = u.subject.trim();
+              cachedGroups.sort((a, b) => a.subject.localeCompare(b.subject, "pt-BR"));
+            }
+            if (typeof u.announce === "boolean") {
+              existing.announce = u.announce;
             }
           }
         } catch (e) {}
@@ -3143,10 +3203,11 @@ app.get(["/", "/qr"], async (req, res) => {
             }
           }
 
-          const doneCount = (c.sentCount || 0) + (c.failedCount || 0);
+          const doneCount = (c.sentCount || 0) + (c.failedCount || 0) + (c.skippedCount || 0);
           const pct = c.totalGroups > 0 ? Math.round((doneCount / c.totalGroups) * 100) : 0;
           bar.style.width = pct + '%';
-          counters.innerText = \`\${c.sentCount || 0} / \${c.totalGroups || 0} submetidos ao WhatsApp\`;
+          const skipSuffix = (c.skippedCount || 0) > 0 ? \` • \${c.skippedCount} fechados pulados\` : '';
+          counters.innerText = \`\${c.sentCount || 0} / \${c.totalGroups || 0} submetidos ao WhatsApp\${skipSuffix}\`;
           const d = data.delivery || {};
           statusTxt.innerText = (c.safetyReason || c.statusText || 'Pronto.') +
             '\\nRecebimento em pelo menos um destinatário: ' + (d.confirmed || 0) +
