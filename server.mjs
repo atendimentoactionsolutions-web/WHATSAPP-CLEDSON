@@ -3,6 +3,8 @@ import express from "express";
 import makeWASocket, {
   useMultiFileAuthState,
   DisconnectReason,
+  fetchLatestWaWebVersion,
+  fetchLatestBaileysVersion,
   generateWAMessage,
   generateMessageIDV2,
   areJidsSameUser,
@@ -19,12 +21,14 @@ import { DeliveryStore } from "./delivery-store.mjs";
 import { reliableSend } from "./reliable-send.mjs";
 import { createRetryGuardCache, createNoopPlaceholderCache, attachBaileysStabilityGuard } from "./baileys-stability-guard.mjs";
 import { checkGroupSendPermission } from "./group-send-guard.mjs";
+import { resolveWhatsAppVersion } from "./wa-version-resolver.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SESSION_DIR = path.join(__dirname, ".wa-session");
 const DATA_DIR = path.join(__dirname, "data");
 const CONFIG_FILE = path.join(DATA_DIR, "config.json");
 const ADS_FILE = path.join(DATA_DIR, "ads.json");
+const WA_VERSION_CACHE_FILE = path.join(DATA_DIR, "wa_version_cache.json");
 const PORT = process.env.PORT || 3010;
 const API_SECRET = process.env.WA_API_SECRET || "cledson2026";
 
@@ -172,6 +176,7 @@ let waUser = null;
 let waName = null;
 let waInitPromise = null;
 let reconnectTimer = null;
+let consecutive405Count = 0;
 let cachedGroups = [];
 
 // ─── Estado do Disparador Anti-Ban (Fila Humana com Rotação) ────────────────
@@ -896,10 +901,17 @@ async function initWhatsApp(forceReset = false) {
       if (!fs.existsSync(SESSION_DIR)) fs.mkdirSync(SESSION_DIR, { recursive: true });
 
       waStatus = "CONNECTING";
-      console.log("🔄 [WHATSAPP CLEDSON] Conectando ao WhatsApp...");
+      const { version: waVersion, source: waVersionSource } = await resolveWhatsAppVersion({
+        fetchWaWeb: fetchLatestWaWebVersion,
+        fetchBaileys: fetchLatestBaileysVersion,
+        cacheFile: WA_VERSION_CACHE_FILE,
+        logger,
+      });
+      console.log(`🔄 [WHATSAPP CLEDSON] Conectando ao WhatsApp (versão ${waVersion.join(".")} via ${waVersionSource})...`);
 
       const { state, saveCreds } = await useMultiFileAuthState(SESSION_DIR);
       const sock = makeWASocket({
+        version: waVersion,
         logger,
         auth: {
           creds: state.creds,
@@ -1115,12 +1127,24 @@ async function initWhatsApp(forceReset = false) {
 
           if (reconnectTimer) clearTimeout(reconnectTimer);
           if (reconnect) {
-            console.log(`⚠️ [WHATSAPP] Conexão encerrada (código ${code || 'desconhecido'}). Reconectando em 3s...`);
-            reconnectTimer = setTimeout(() => {
-              reconnectTimer = null;
-              initWhatsApp().catch((err) => console.error("Erro na reconexão:", err));
-            }, 3000);
+            if (code === 405) {
+              consecutive405Count++;
+              const backoffMs = Math.min(30000, 4000 * consecutive405Count);
+              console.log(`⚠️ [WHATSAPP] Conexão encerrada (código 405 — versão rejeitada). Atualizando versão e reconectando em ${Math.round(backoffMs / 1000)}s...`);
+              reconnectTimer = setTimeout(() => {
+                reconnectTimer = null;
+                initWhatsApp().catch((err) => console.error("Erro na reconexão:", err));
+              }, backoffMs);
+            } else {
+              consecutive405Count = 0;
+              console.log(`⚠️ [WHATSAPP] Conexão encerrada (código ${code || 'desconhecido'}). Reconectando em 3s...`);
+              reconnectTimer = setTimeout(() => {
+                reconnectTimer = null;
+                initWhatsApp().catch((err) => console.error("Erro na reconexão:", err));
+              }, 3000);
+            }
           } else {
+            consecutive405Count = 0;
             console.log("⚠️ [WHATSAPP] Sessão desconectada pelo usuário. Resetando sessão...");
             try { fs.rmSync(SESSION_DIR, { recursive: true, force: true }); } catch (e) {}
             reconnectTimer = setTimeout(() => {
@@ -1129,6 +1153,7 @@ async function initWhatsApp(forceReset = false) {
             }, 2000);
           }
         } else if (connection === "open") {
+          consecutive405Count = 0;
           if (reconnectTimer) {
             clearTimeout(reconnectTimer);
             reconnectTimer = null;

@@ -6,8 +6,8 @@ grep -q codex-maintenance /usr/local/bin/healthcheck-buscador.sh
 cd "$release"
 npm test
 node --check server.mjs
-# Never restart this service while a campaign is active or pending.
-curl -fsS --max-time 5 http://127.0.0.1:3010/status | node -e 'let s="";process.stdin.on("data",d=>s+=d);process.stdin.on("end",()=>{const c=JSON.parse(s).campaign;if(c.isRunning||c.hasPending)process.exit(1)})'
+# Never restart this service while a campaign is actively sending (or pending on a healthy connection).
+curl -fsS --max-time 5 http://127.0.0.1:3010/status | node -e 'let s="";process.stdin.on("data",d=>s+=d);process.stdin.on("end",()=>{const x=JSON.parse(s);const c=x.campaign||{};if(c.isRunning||(c.hasPending&&x.status==="CONNECTED"))process.exit(1)})'
 backup="/opt/backups/whatsapp-cledson-$(date -u +%Y%m%dT%H%M%SZ)"
 install -d -m 700 "$backup"
 touch "$app/.git/codex-maintenance"
@@ -32,7 +32,7 @@ chmod 600 "$backup/application.tar.gz"
 if test -f "$app/package-lock.json"; then touch "$backup/had-lockfile"; fi
 mv "$app/node_modules" "$backup/node_modules"
 mv "$release/node_modules" "$app/node_modules"
-for file in server.mjs delivery-store.mjs reliable-send.mjs signal-session-guard.mjs baileys-stability-guard.mjs group-send-guard.mjs package.json package-lock.json README.md; do cp "$release/$file" "$app/$file"; done
+for file in server.mjs delivery-store.mjs reliable-send.mjs signal-session-guard.mjs baileys-stability-guard.mjs group-send-guard.mjs wa-version-resolver.mjs package.json package-lock.json README.md; do cp "$release/$file" "$app/$file"; done
 mkdir -p "$app/tests" "$app/scripts"
 cp "$release/tests/"*.mjs "$app/tests/"
 cp "$release/scripts/deploy-vps.sh" "$app/scripts/deploy-vps.sh"
