@@ -5,12 +5,12 @@ export const SAFE_LIMITS = {
   MIN_DELAY_FLOOR_SEC: 15,
   DEFAULT_MIN_DELAY_SEC: 25,
   DEFAULT_MAX_DELAY_SEC: 55,
-  DEFAULT_BATCH_SIZE: 15,
+  DEFAULT_BATCH_SIZE: 0,
   DEFAULT_BATCH_PAUSE_MIN_SEC: 180,
   DEFAULT_BATCH_PAUSE_MAX_SEC: 300,
-  DEFAULT_MAX_PER_HOUR: 45,
-  DEFAULT_MAX_PER_DAY: 180,
-  DEFAULT_GROUP_COOLDOWN_HOURS: 3,
+  DEFAULT_MAX_PER_HOUR: 0,
+  DEFAULT_MAX_PER_DAY: 0,
+  DEFAULT_GROUP_COOLDOWN_HOURS: 0,
   DEFAULT_QUIET_START_HOUR: 21,
   DEFAULT_QUIET_END_HOUR: 8,
   DEFAULT_META_TTL_MS: 20 * 60 * 1000,
@@ -101,17 +101,15 @@ export function computeBatchPauseSec(minPauseSec, maxPauseSec, rng = Math.random
   return Math.round(lo + u * (hi - lo));
 }
 
-// Avoid robotic 100% "composing" -> "paused" metronome before every single group send.
-// Scales lightly with caption length and adds a natural post-typing hesitation before hitting send.
+// Interleaved human typing simulation: alternates naturally (~55% typing, ~45% direct send)
+// and scales lightly with caption length + natural post-typing hesitation before sending.
 export function computeTypingPlan(enabled, captionLength = 0, rng = Math.random) {
   if (!enabled) return { shouldType: false, durationSec: 0, postPauseMs: 0 };
-  // ~75% of sends show typing (humans often paste/forward media without typing long)
-  if (rng() > 0.75) return { shouldType: false, durationSec: 0, postPauseMs: Math.round(400 + rng() * 900) };
+  if (rng() > 0.55) return { shouldType: false, durationSec: 0, postPauseMs: Math.round(400 + rng() * 900) };
   const len = Math.max(0, Number(captionLength) || 0);
   const baseMin = len > 250 ? 4 : len > 80 ? 3 : 2;
   const baseMax = len > 250 ? 9 : len > 80 ? 7 : 5;
   const durationSec = Math.round(baseMin + ((rng() + rng()) / 2) * (baseMax - baseMin));
-  // Natural hesitation between stopping typing and pressing Enter (0.6s - 1.8s)
   const postPauseMs = Math.round(600 + rng() * 1200);
   return { shouldType: true, durationSec, postPauseMs };
 }

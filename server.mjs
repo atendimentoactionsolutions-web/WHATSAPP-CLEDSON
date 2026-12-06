@@ -67,7 +67,7 @@ const defaultConfig = {
   maxPerHour: SAFE_LIMITS.DEFAULT_MAX_PER_HOUR,
   maxPerDay: SAFE_LIMITS.DEFAULT_MAX_PER_DAY,
   groupCooldownHours: SAFE_LIMITS.DEFAULT_GROUP_COOLDOWN_HOURS,
-  respectHumanHours: true,
+  respectHumanHours: false,
   shuffleGroups: true,
   simulateTyping: true,
   rotationMode: "round_robin", // "round_robin" (alterna 1, 2, 3...) ou "random" (sorteia)
@@ -114,7 +114,16 @@ function loadConfig() {
   try {
     if (fs.existsSync(CONFIG_FILE)) {
       const parsed = JSON.parse(fs.readFileSync(CONFIG_FILE, "utf-8"));
-      const cfg = { ...defaultConfig, ...parsed, ...sanitizeSafetyConfig({ ...defaultConfig, ...parsed }) };
+      const cfg = {
+        ...defaultConfig,
+        ...parsed,
+        ...sanitizeSafetyConfig({ ...defaultConfig, ...parsed }),
+        batchSize: 0,
+        maxPerHour: 0,
+        maxPerDay: 0,
+        groupCooldownHours: 0,
+        respectHumanHours: false,
+      };
       if (!Array.isArray(cfg.hiddenGroups)) cfg.hiddenGroups = [];
       if (!Array.isArray(cfg.selectedGroups)) cfg.selectedGroups = [];
       const hiddenSet = new Set(cfg.hiddenGroups);
@@ -680,8 +689,8 @@ async function startHumanBroadcast({ targetGroupIds, source = "Painel Web", resu
         }
         if (campaignState.shouldStop) break;
 
-        // Janela de horário humano (08h às 21h Brasília): evita disparos de madrugada
-        while (!campaignState.shouldStop && appConfig.respectHumanHours !== false) {
+        // Janela de horário humano (desativada por padrão conforme preferência do usuário)
+        while (!campaignState.shouldStop && appConfig.respectHumanHours === true) {
           const hrs = isWithinHumanHours({ enabled: true });
           if (hrs.allowed) break;
           await setAccountPresence("unavailable");
@@ -2927,11 +2936,7 @@ app.get(["/", "/qr"], async (req, res) => {
 
         <div class="section-card">
           <div class="safety-header">
-            <strong>Proteção da Conta e Limites</strong>
-            <div class="safety-meters">
-              <span id="meterHour" class="safety-pill">1h: 0 / 45</span>
-              <span id="meterDay" class="safety-pill">24h: 0 / 180</span>
-            </div>
+            <strong>Intervalo entre Envios</strong>
           </div>
 
           <div class="settings-row">
@@ -2945,41 +2950,8 @@ app.get(["/", "/qr"], async (req, res) => {
             </div>
           </div>
 
-          <div class="settings-row">
-            <div>
-              <span class="field-label">Descanso a cada (envios)</span>
-              <input type="number" id="batchSizeInput" value="15" min="0" max="100" onchange="saveAllSettings()" />
-            </div>
-            <div>
-              <span class="field-label">Cooldown por grupo (horas)</span>
-              <input type="number" id="groupCooldownInput" value="3" min="0" max="72" onchange="saveAllSettings()" />
-            </div>
-          </div>
-
-          <div class="settings-row">
-            <div>
-              <span class="field-label">Descanso do lote mín (seg)</span>
-              <input type="number" id="batchPauseMinInput" value="180" min="30" max="1800" onchange="saveAllSettings()" />
-            </div>
-            <div>
-              <span class="field-label">Descanso do lote máx (seg)</span>
-              <input type="number" id="batchPauseMaxInput" value="300" min="30" max="3600" onchange="saveAllSettings()" />
-            </div>
-          </div>
-
-          <div class="settings-row">
-            <div>
-              <span class="field-label">Limite por hora (0 = livre)</span>
-              <input type="number" id="maxPerHourInput" value="45" min="0" max="200" onchange="saveAllSettings()" />
-            </div>
-            <div>
-              <span class="field-label">Limite 24h (0 = livre)</span>
-              <input type="number" id="maxPerDayInput" value="180" min="0" max="1000" onchange="saveAllSettings()" />
-            </div>
-          </div>
-
           <div style="font-size:12px;color:var(--text-tertiary);margin-top:10px;line-height:1.45;">
-            Pausa automática em caso de limite de taxa (429), rejeição ou falhas consecutivas. Grupos atendidos recentemente são pulados automaticamente.
+            O intervalo varia naturalmente entre o mínimo e o máximo. Proteção automática contra limite de taxa (429) e rejeições ativa em segundo plano.
           </div>
         </div>
 
@@ -2988,15 +2960,11 @@ app.get(["/", "/qr"], async (req, res) => {
         <div class="checkbox-row">
           <label>
             <input type="checkbox" id="typingCheck" checked onchange="saveAllSettings()" />
-            Simular digitação proporcional ao texto
+            Simular digitação intercalada
           </label>
           <label>
             <input type="checkbox" id="shuffleCheck" checked onchange="saveAllSettings()" />
             Embaralhar ordem dos grupos
-          </label>
-          <label>
-            <input type="checkbox" id="humanHoursCheck" checked onchange="saveAllSettings()" />
-            Respeitar horário humano (08h às 21h)
           </label>
         </div>
 
@@ -3739,15 +3707,13 @@ app.get(["/", "/qr"], async (req, res) => {
       return {
         minDelaySec: Math.max(15, numVal('minDelayInput', 25)),
         maxDelaySec: Math.max(15, numVal('maxDelayInput', 55)),
-        batchSize: Math.max(0, numVal('batchSizeInput', 15)),
-        batchPauseMinSec: Math.max(30, numVal('batchPauseMinInput', 180)),
-        batchPauseMaxSec: Math.max(30, numVal('batchPauseMaxInput', 300)),
-        maxPerHour: Math.max(0, numVal('maxPerHourInput', 45)),
-        maxPerDay: Math.max(0, numVal('maxPerDayInput', 180)),
-        groupCooldownHours: Math.max(0, numVal('groupCooldownInput', 3)),
+        batchSize: 0,
+        maxPerHour: 0,
+        maxPerDay: 0,
+        groupCooldownHours: 0,
+        respectHumanHours: false,
         simulateTyping: document.getElementById('typingCheck').checked,
         shuffleGroups: document.getElementById('shuffleCheck').checked,
-        respectHumanHours: document.getElementById('humanHoursCheck')?.checked !== false,
         rotationMode: document.getElementById('rotationModeSelect').value,
       };
     }
