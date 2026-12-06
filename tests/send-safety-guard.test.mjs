@@ -181,8 +181,10 @@ test('campaign circuit breaker pauses on 429, consecutive failures, uncertain st
   assert.equal(ban.trip, true);
   assert.equal(ban.severity, 'STOP');
 
-  // Server rejection pauses immediately
-  const rej = cb.recordServerRejection('123@g.us');
+  // Server rejection pauses after 3 rejections (single closed group does not pause whole campaign)
+  assert.equal(cb.recordServerRejection('123@g.us').trip, false);
+  assert.equal(cb.recordServerRejection('124@g.us').trip, false);
+  const rej = cb.recordServerRejection('125@g.us');
   assert.equal(rej.trip, true);
   assert.equal(rej.severity, 'PAUSE');
 });

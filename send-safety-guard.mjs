@@ -466,10 +466,12 @@ export function classifyDisconnect(code, err = null, attempt = 1, rng = Math.ran
 export function createCampaignCircuitBreaker({
   maxConsecutiveFailures = 3,
   maxConsecutiveUncertain = 2,
+  maxServerRejections = 3,
 } = {}) {
   let consecutiveFailures = 0;
   let consecutiveUncertain = 0;
   let rateLimitHits = 0;
+  let serverRejections = 0;
 
   return {
     recordSuccess() {
@@ -520,16 +522,21 @@ export function createCampaignCircuitBreaker({
       return { trip: false, severity: null, kind, reason: null };
     },
     recordServerRejection(jid) {
-      return {
-        trip: true,
-        severity: 'PAUSE',
-        kind: 'SERVER_REJECTED',
-        reason: `O WhatsApp rejeitou uma mensagem enviada (${jid || 'grupo'}). Disparo pausado automaticamente por segurança.`,
-      };
+      serverRejections += 1;
+      if (serverRejections >= maxServerRejections) {
+        return {
+          trip: true,
+          severity: 'PAUSE',
+          kind: 'SERVER_REJECTED',
+          reason: `O WhatsApp rejeitou ${serverRejections} mensagens nesta campanha (última: ${jid || 'grupo'}). Disparo pausado automaticamente por segurança.`,
+        };
+      }
+      return { trip: false, severity: null, kind: 'SERVER_REJECTED_SINGLE', reason: null };
     },
     resetStreaks() {
       consecutiveFailures = 0;
       consecutiveUncertain = 0;
+      serverRejections = 0;
     },
     getState() {
       return { consecutiveFailures, consecutiveUncertain, rateLimitHits };

@@ -2314,7 +2314,7 @@ app.get(["/", "/qr"], async (req, res) => {
       color: var(--text-secondary);
     }
 
-    .ios-switch input {
+    .ios-switch input[type="checkbox"] {
       appearance: none;
       -webkit-appearance: none;
       width: 38px;
