@@ -2243,6 +2243,112 @@ app.get(["/", "/qr"], async (req, res) => {
 
     @keyframes spin { to { transform: rotate(360deg); } }
 
+    /* Focus Ring & Custom macOS Scrollbars */
+    :focus-visible {
+      outline: none;
+      box-shadow: 0 0 0 3px rgba(10, 132, 255, 0.45);
+    }
+
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.14); border-radius: 999px; }
+    ::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.24); }
+
+    /* Clean single-row compact controls & hover-only row actions */
+    .compact-config-grid {
+      display: grid;
+      grid-template-columns: 1.4fr 0.8fr 0.8fr;
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+
+    @media (max-width: 640px) {
+      .compact-config-grid { grid-template-columns: 1fr; }
+    }
+
+    .divider {
+      height: 1px;
+      background: var(--border);
+      margin: 20px 0;
+    }
+
+    .group-item .btn-ghost-sm {
+      opacity: 0.35;
+      transition: opacity 150ms ease, background 150ms ease, color 150ms ease;
+    }
+
+    .group-item:hover .btn-ghost-sm,
+    .group-item:focus-within .btn-ghost-sm {
+      opacity: 1;
+    }
+
+    details.logs-disclosure {
+      margin-top: 12px;
+    }
+
+    details.logs-disclosure summary {
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-tertiary);
+      cursor: pointer;
+      user-select: none;
+      list-style: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    details.logs-disclosure summary:hover {
+      color: var(--text-secondary);
+    }
+
+    /* Native iOS-style Switch */
+    .ios-switch {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      cursor: pointer;
+      user-select: none;
+      font-size: 13px;
+      color: var(--text-secondary);
+    }
+
+    .ios-switch input {
+      appearance: none;
+      -webkit-appearance: none;
+      width: 38px;
+      height: 22px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.14);
+      border: 1px solid var(--border);
+      position: relative;
+      transition: background 180ms ease, border-color 180ms ease;
+      flex-shrink: 0;
+    }
+
+    .ios-switch input::after {
+      content: "";
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      background: #ffffff;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.4);
+      transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    .ios-switch input:checked {
+      background: var(--green);
+      border-color: transparent;
+    }
+
+    .ios-switch input:checked::after {
+      transform: translateX(16px);
+    }
+
     /* Main Grid */
     .grid {
       display: grid;
@@ -2879,92 +2985,76 @@ app.get(["/", "/qr"], async (req, res) => {
     </div>
 
     <div id="appSection" class="grid" style="display:none;">
-      <!-- Coluna Esquerda: Anúncios e Proteção -->
+      <!-- Coluna Esquerda: Campanha -->
       <div class="panel">
         <div class="panel-title">
-          <span>Anúncios Ativos</span>
-          <a class="link-action" onclick="switchMainView('galeria')">Gerenciar Banco</a>
+          <span>Campanha</span>
+          <a class="link-action" onclick="switchMainView('galeria')">Banco de Anúncios</a>
         </div>
-        <p class="panel-sub">Apenas anúncios marcados como ativos entram na rotação entre os grupos.</p>
 
-        <div class="tabs-bar" id="tabsBar"></div>
+        <div class="tabs-bar" id="tabsBar" style="margin-top:12px;"></div>
 
-        <div class="ad-card" id="adEditorCard">
+        <div id="adEditorCard" style="margin-bottom:16px;">
           <div id="adEditorContent">
             <div class="ad-card-header">
               <input type="text" id="adNameInput" class="ad-name-input" placeholder="Nome do anúncio" oninput="onAdFieldChange(false)" />
               <label class="ad-toggle-label">
                 <input type="checkbox" id="adEnabledCheck" onchange="onAdFieldChange(true)" checked />
-                Incluir no disparo
+                Ativo
               </label>
             </div>
 
-            <label class="field-label">Imagem do anúncio (clique ou cole com Ctrl+V)</label>
-            <div class="upload-zone" id="uploadZone" onclick="document.getElementById('fileInput').click()">
+            <div class="upload-zone" id="uploadZone" style="padding:14px 16px;" onclick="document.getElementById('fileInput').click()">
               <input type="file" id="fileInput" accept="image/*" onchange="handleFileSelect(event)" />
               <div id="uploadPlaceholder">
-                <div style="font-size:13.5px;font-weight:500;color:var(--text);">Selecionar imagem</div>
-                <div style="font-size:12px;color:var(--text-tertiary);margin-top:3px;">JPG, PNG ou cole diretamente da área de transferência</div>
+                <div style="font-size:13px;font-weight:500;color:var(--text-secondary);">Adicionar imagem ou colar (Ctrl+V)</div>
               </div>
               <div id="uploadPreview" class="preview-container" style="display:none;">
-                <img id="previewImg" src="" alt="Prévia do anúncio" />
-                <button type="button" class="btn btn-danger" onclick="removeImage(event)">Remover imagem</button>
+                <img id="previewImg" src="" alt="Prévia do anúncio" style="max-height:150px;" />
+                <button type="button" class="btn btn-danger" style="padding:5px 10px;font-size:12px;" onclick="removeImage(event)">Remover imagem</button>
               </div>
             </div>
 
-            <label class="field-label">Descrição / Legenda</label>
-            <textarea id="captionInput" placeholder="Digite o texto deste anúncio..." oninput="onAdFieldChange(false)"></textarea>
+            <textarea id="captionInput" placeholder="Texto do anúncio..." style="min-height:110px;" oninput="onAdFieldChange(false)"></textarea>
           </div>
 
           <div id="adEditorEmpty" style="display:none;padding:28px 16px;text-align:center;">
-            <div style="font-size:15px;font-weight:600;color:var(--text);margin-bottom:6px;">Nenhum anúncio selecionado</div>
-            <p style="font-size:13px;color:var(--text-secondary);margin-bottom:16px;">Acesse o Banco de Anúncios e marque os produtos que deseja enviar hoje.</p>
-            <button class="btn btn-solid-light" onclick="switchMainView('galeria')">Abrir Banco de Anúncios</button>
+            <div style="font-size:14.5px;font-weight:600;color:var(--text);margin-bottom:6px;">Nenhum anúncio ativo</div>
+            <p style="font-size:13px;color:var(--text-secondary);margin-bottom:14px;">Ative pelo menos um produto no Banco de Anúncios.</p>
+            <button class="btn btn-solid-light" onclick="switchMainView('galeria')">Abrir Banco</button>
           </div>
         </div>
 
-        <div class="section-card">
-          <label class="field-label">Rotação entre anúncios</label>
-          <select id="rotationModeSelect" onchange="saveAllSettings()">
-            <option value="round_robin">Alternar em ordem (Anúncio 1, 2, 3...)</option>
-            <option value="random">Sorteio aleatório a cada grupo</option>
-          </select>
-          <div style="font-size:12px;color:var(--text-tertiary);margin-top:6px;">
-            Alternar ofertas diferentes reduz repetição e protege a reputação do número.
-          </div>
-        </div>
+        <div class="divider"></div>
 
-        <div class="section-card">
-          <div class="safety-header">
-            <strong>Intervalo entre Envios</strong>
+        <div class="compact-config-grid">
+          <div>
+            <span class="field-label">Rotação</span>
+            <select id="rotationModeSelect" onchange="saveAllSettings()">
+              <option value="round_robin">Em ordem</option>
+              <option value="random">Aleatório</option>
+            </select>
           </div>
-
-          <div class="settings-row">
-            <div>
-              <span class="field-label">Espera mínima (mín. 15s)</span>
-              <input type="number" id="minDelayInput" value="25" min="15" max="600" onchange="saveAllSettings()" />
-            </div>
-            <div>
-              <span class="field-label">Espera máxima (seg)</span>
-              <input type="number" id="maxDelayInput" value="55" min="15" max="900" onchange="saveAllSettings()" />
-            </div>
+          <div>
+            <span class="field-label">Mínimo (s)</span>
+            <input type="number" id="minDelayInput" value="25" min="15" max="600" onchange="saveAllSettings()" />
           </div>
-
-          <div style="font-size:12px;color:var(--text-tertiary);margin-top:10px;line-height:1.45;">
-            O intervalo varia naturalmente entre o mínimo e o máximo. Proteção automática contra limite de taxa (429) e rejeições ativa em segundo plano.
+          <div>
+            <span class="field-label">Máximo (s)</span>
+            <input type="number" id="maxDelayInput" value="55" min="15" max="900" onchange="saveAllSettings()" />
           </div>
         </div>
 
         <div id="adVarietyWarning" class="alert-banner warn" style="margin-bottom:12px;"></div>
 
-        <div class="checkbox-row">
-          <label>
+        <div class="checkbox-row" style="margin:12px 0 20px;">
+          <label class="ios-switch">
             <input type="checkbox" id="typingCheck" checked onchange="saveAllSettings()" />
-            Simular digitação intercalada
+            <span>Digitação intercalada</span>
           </label>
-          <label>
+          <label class="ios-switch">
             <input type="checkbox" id="shuffleCheck" checked onchange="saveAllSettings()" />
-            Embaralhar ordem dos grupos
+            <span>Embaralhar grupos</span>
           </label>
         </div>
 
@@ -2974,13 +3064,13 @@ app.get(["/", "/qr"], async (req, res) => {
           </button>
           <div style="display:flex;gap:10px;">
             <button id="resumePendingBtn" class="btn btn-green" style="display:none;flex:1;padding:11px;" onclick="resumePendingBroadcast()">
-              Retomar Fila Pendente
+              Retomar Fila
             </button>
             <button id="pauseBtn" class="btn btn-amber" style="display:none;flex:1;padding:11px;" onclick="togglePauseBroadcast()">
-              Pausar Disparo
+              Pausar
             </button>
             <button id="stopBtn" class="btn btn-danger" style="display:none;flex:1;padding:11px;" onclick="stopBroadcast()">
-              Parar Disparo
+              Parar
             </button>
           </div>
         </div>
@@ -2988,50 +3078,53 @@ app.get(["/", "/qr"], async (req, res) => {
 
       <!-- Coluna Direita: Grupos e Progresso -->
       <div class="panel">
-        <div class="panel-title">
-          <span>Grupos de Vendas (<span id="selectedCounter">0</span> de <span id="totalActiveCounter">0</span>)</span>
-          <button class="btn" onclick="loadGroups(true)" id="refreshGroupsBtn">Atualizar</button>
-        </div>
-        <p class="panel-sub">Selecione os grupos de destino. Grupos ocultos ficam bloqueados contra qualquer disparo.</p>
-
-        <div class="group-subtabs-bar">
-          <button id="groupTabActive" class="nav-tab active" onclick="setGroupFilter('active')">
-            Ativos <span id="activeGroupsCount" class="nav-count">0</span>
-          </button>
-          <button id="groupTabHidden" class="nav-tab" onclick="setGroupFilter('hidden')">
-            Ocultos <span id="hiddenGroupsCount" class="nav-count">0</span>
-          </button>
+        <div class="panel-title" style="margin-bottom:14px;">
+          <span>Grupos (<span id="selectedCounter">0</span>/<span id="totalActiveCounter">0</span>)</span>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <div class="group-subtabs-bar" style="margin-bottom:0;">
+              <button id="groupTabActive" class="nav-tab active" style="padding:5px 10px;font-size:12px;" onclick="setGroupFilter('active')">
+                Ativos <span id="activeGroupsCount" class="nav-count">0</span>
+              </button>
+              <button id="groupTabHidden" class="nav-tab" style="padding:5px 10px;font-size:12px;" onclick="setGroupFilter('hidden')">
+                Ocultos <span id="hiddenGroupsCount" class="nav-count">0</span>
+              </button>
+            </div>
+            <button class="btn" style="padding:6px 12px;font-size:12px;" onclick="loadGroups(true)" id="refreshGroupsBtn">Atualizar</button>
+          </div>
         </div>
 
         <div class="group-toolbar" id="activeGroupsToolbar">
-          <input type="text" id="groupSearch" class="group-search" placeholder="Buscar grupo pelo nome..." oninput="renderGroups()" />
+          <input type="text" id="groupSearch" class="group-search" placeholder="Buscar grupo..." oninput="renderGroups()" />
           <div class="toolbar-btn-group">
-            <button class="btn btn-solid-light" onclick="selectAllGroups(true)">Selecionar Todos</button>
-            <button class="btn" onclick="selectAllGroups(false)">Limpar</button>
+            <button class="btn btn-solid-light" style="padding:7px 12px;font-size:12px;" onclick="selectAllGroups(true)">Todos</button>
+            <button class="btn" style="padding:7px 12px;font-size:12px;" onclick="selectAllGroups(false)">Limpar</button>
           </div>
         </div>
 
         <div class="group-toolbar" id="hiddenGroupsToolbar" style="display:none;">
-          <input type="text" id="hiddenGroupSearch" class="group-search" placeholder="Buscar nos grupos ocultos..." oninput="renderGroups()" />
+          <input type="text" id="hiddenGroupSearch" class="group-search" placeholder="Buscar ocultos..." oninput="renderGroups()" />
           <div class="toolbar-btn-group">
-            <button class="btn" onclick="unhideAllGroups()">Reexibir Todos</button>
+            <button class="btn" style="padding:7px 12px;font-size:12px;" onclick="unhideAllGroups()">Reexibir Todos</button>
           </div>
         </div>
 
-        <div class="groups-list" id="groupsList">
+        <div class="groups-list" id="groupsList" style="max-height:390px;">
           <div style="padding:28px;text-align:center;color:var(--text-secondary);font-size:13px;">Carregando grupos...</div>
         </div>
 
-        <div class="progress-card">
+        <div class="progress-card" style="padding:14px 16px;">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-            <strong style="font-size:13.5px;font-weight:600;">Progresso do Disparo</strong>
-            <span id="campaignCounters" style="font-size:12.5px;color:var(--green);font-weight:600;font-variant-numeric:tabular-nums;">0 / 0</span>
+            <span style="font-size:12.5px;font-weight:600;color:var(--text);">Progresso</span>
+            <span id="campaignCounters" style="font-size:12px;color:var(--green);font-weight:600;font-variant-numeric:tabular-nums;">0 / 0</span>
           </div>
-          <div class="progress-bar-bg"><div class="progress-bar-fill" id="progressBar"></div></div>
-          <div id="campaignStatusText" style="font-size:12.5px;color:var(--text-secondary);white-space:pre-line;">Pronto para disparar.</div>
-          <div class="logs-box" id="logsBox">
-            <div style="color:var(--text-tertiary);">Os registros de envio aparecerão aqui em tempo real.</div>
-          </div>
+          <div class="progress-bar-bg" style="margin:10px 0;"><div class="progress-bar-fill" id="progressBar"></div></div>
+          <div id="campaignStatusText" style="font-size:12px;color:var(--text-secondary);white-space:pre-line;">Pronto para disparar.</div>
+          <details class="logs-disclosure">
+            <summary>Ver registros de envio</summary>
+            <div class="logs-box" id="logsBox">
+              <div style="color:var(--text-tertiary);">Nenhum envio registrado ainda.</div>
+            </div>
+          </details>
         </div>
       </div>
     </div>
@@ -3686,7 +3779,29 @@ app.get(["/", "/qr"], async (req, res) => {
       }).join('');
     }
 
+    function updateKpiRibbon() {
+      const activeGroups = allGroups.filter(g => !hiddenSet.has(g.id));
+      const activeSelected = activeGroups.filter(g => selectedSet.has(g.id)).length;
+      const activeAds = adsList.filter(a => a.enabled && (a.caption?.trim() || a.imageBase64)).length;
+      const minD = parseInt(document.getElementById('minDelayInput')?.value, 10) || 25;
+      const maxD = parseInt(document.getElementById('maxDelayInput')?.value, 10) || 55;
+      const typingOn = document.getElementById('typingCheck')?.checked;
+
+      const setTxt = (id, v) => { const el = document.getElementById(id); if (el) el.innerText = v; };
+      setTxt('kpiGroups', String(activeSelected));
+      setTxt('kpiGroupsSub', 'de ' + activeGroups.length + ' ativos');
+      setTxt('kpiAds', String(activeAds));
+      setTxt('kpiAdsSub', adsList.length + ' salvos no banco');
+      setTxt('kpiCadence', minD + 's – ' + maxD + 's');
+      setTxt('kpiCadenceSub', typingOn ? 'Digitação intercalada' : 'Envio direto');
+    }
+
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') closeEditModal();
+    });
+
     function updateAdVarietyWarning() {
+      updateKpiRibbon();
       const box = document.getElementById('adVarietyWarning');
       if (!box) return;
       const activeAds = adsList.filter(a => a.enabled && (a.caption?.trim() || a.imageBase64));
@@ -3814,6 +3929,8 @@ app.get(["/", "/qr"], async (req, res) => {
       document.getElementById('statusPillText').innerText = 'Conectado · +55 11 93008-9729';
       document.getElementById('accountSubtitle').innerText = 'Cledson · Prévia Local';
       document.getElementById('qrSection').style.display = 'none';
+      const kpi = document.getElementById('kpiRibbon');
+      if (kpi) kpi.style.display = 'grid';
       document.getElementById('appSection').style.display = 'grid';
 
       adsList = [
@@ -3866,6 +3983,8 @@ app.get(["/", "/qr"], async (req, res) => {
           pillText.innerText = 'Conectado · +' + (data.user || '');
           sub.innerText = (data.name || 'Cledson') + ' · Sessão ativa';
           qrSec.style.display = 'none';
+          const kpi = document.getElementById('kpiRibbon');
+          if (kpi) kpi.style.display = 'grid';
 
           const galeriaSec = document.getElementById('galeriaSection');
           const retornoSec = document.getElementById('retornoSection');
@@ -3901,6 +4020,8 @@ app.get(["/", "/qr"], async (req, res) => {
           pillText.innerText = 'Aguardando conexão';
           sub.innerText = 'Escaneie o QR Code para iniciar';
           qrSec.style.display = 'block';
+          const kpi = document.getElementById('kpiRibbon');
+          if (kpi) kpi.style.display = 'none';
           appSec.style.display = 'none';
           if (data.hasQr && data.qrCodeDataUrl) {
             qrBox.innerHTML = '<img src="' + data.qrCodeDataUrl + '" alt="QR Code" />';
