@@ -965,20 +965,24 @@ async function startHumanBroadcast({ targetGroupIds, source = "Painel Web", resu
           addCampaignLog(groupName, "ERROR", `Falha: ${rawErr?.message || lastErr?.message || "erro desconhecido"}`);
           console.error(`❌ [ERRO DISPARO] ${groupName}:`, rawErr?.message || lastErr?.message);
 
-          // Circuit breaker: pausa/interrompe automaticamente em 429, alertas de restrição ou falhas em sequência
+          // Em caso de 429 (rate-limit), faz um respiro automático de 90s em vez de travar a campanha.
+          // Só interrompe em alerta explícito de restrição/banimento.
           const cb = activeCircuitBreaker.recordFailure(rawErr || lastErr);
-          if (cb.trip) {
-            if (cb.severity === "STOP") {
-              accountAlert = {
-                level: "danger",
-                code: rawErr?.data || rawErr?.status || 0,
-                message: cb.reason,
-                at: new Date().toISOString(),
-              };
-              triggerSafetyPause(cb.reason, true);
-              break;
-            } else {
-              triggerSafetyPause(cb.reason, false);
+          if (cb.trip && cb.severity === "STOP") {
+            accountAlert = {
+              level: "danger",
+              code: rawErr?.data || rawErr?.status || 0,
+              message: cb.reason,
+              at: new Date().toISOString(),
+            };
+            triggerSafetyPause(cb.reason, true);
+            break;
+          } else if (cb.kind === "RATE_LIMIT") {
+            addCampaignLog("Sistema", "WARN", "Limite temporário (429) detectado. Aguardando 90s para resfriar e continuar automaticamente.");
+            for (let cool = 90; cool > 0 && !campaignState.shouldStop; cool--) {
+              campaignState.nextActionInSec = cool;
+              campaignState.statusText = `Resfriando conexão (${cool}s) antes de continuar...`;
+              await delay(1000);
             }
           }
         }
@@ -1165,16 +1169,6 @@ async function initWhatsApp(forceReset = false) {
       sock.ev.on("messages.update", (updates) => {
         for (const { key, update } of updates) {
           deliveryStore.update(key, update.status);
-          if (
-            update?.status === 0 &&
-            key?.fromMe &&
-            campaignState.isRunning &&
-            !campaignState.isPaused &&
-            activeCircuitBreaker
-          ) {
-            const cb = activeCircuitBreaker.recordServerRejection(key.remoteJid);
-            if (cb.trip) triggerSafetyPause(cb.reason, false);
-          }
         }
       });
       sock.ev.on("message-receipt.update", (updates) => {
