@@ -1,6 +1,7 @@
 import "./signal-session-guard.mjs";
 import express from "express";
 import makeWASocket, {
+  Browsers,
   useMultiFileAuthState,
   DisconnectReason,
   fetchLatestWaWebVersion,
@@ -20,8 +21,24 @@ import QRCode from "qrcode";
 import { DeliveryStore } from "./delivery-store.mjs";
 import { reliableSend } from "./reliable-send.mjs";
 import { createRetryGuardCache, createNoopPlaceholderCache, attachBaileysStabilityGuard } from "./baileys-stability-guard.mjs";
-import { checkGroupSendPermission } from "./group-send-guard.mjs";
+import { checkGroupSendPermission, isGroupAccessDeniedError } from "./group-send-guard.mjs";
 import { resolveWhatsAppVersion } from "./wa-version-resolver.mjs";
+import { GroupLeadTracker } from "./group-lead-tracker.mjs";
+import {
+  SAFE_LIMITS,
+  sanitizeSafetyConfig,
+  computeNaturalDelaySec,
+  computeNextBatchSize,
+  computeBatchPauseSec,
+  computeTypingPlan,
+  applyWarmupDelay,
+  isWithinHumanHours,
+  pickHumanAd,
+  GroupMetadataCache,
+  SendRateTracker,
+  classifyDisconnect,
+  createCampaignCircuitBreaker,
+} from "./send-safety-guard.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SESSION_DIR = path.join(__dirname, ".wa-session");
@@ -42,8 +59,15 @@ const logger = pino({ level: "warn" });
 const defaultConfig = {
   selectedGroups: [],
   hiddenGroups: [],
-  minDelaySec: 15,
-  maxDelaySec: 30,
+  minDelaySec: SAFE_LIMITS.DEFAULT_MIN_DELAY_SEC,
+  maxDelaySec: SAFE_LIMITS.DEFAULT_MAX_DELAY_SEC,
+  batchSize: SAFE_LIMITS.DEFAULT_BATCH_SIZE,
+  batchPauseMinSec: SAFE_LIMITS.DEFAULT_BATCH_PAUSE_MIN_SEC,
+  batchPauseMaxSec: SAFE_LIMITS.DEFAULT_BATCH_PAUSE_MAX_SEC,
+  maxPerHour: SAFE_LIMITS.DEFAULT_MAX_PER_HOUR,
+  maxPerDay: SAFE_LIMITS.DEFAULT_MAX_PER_DAY,
+  groupCooldownHours: SAFE_LIMITS.DEFAULT_GROUP_COOLDOWN_HOURS,
+  respectHumanHours: true,
   shuffleGroups: true,
   simulateTyping: true,
   rotationMode: "round_robin", // "round_robin" (alterna 1, 2, 3...) ou "random" (sorteia)
@@ -90,7 +114,7 @@ function loadConfig() {
   try {
     if (fs.existsSync(CONFIG_FILE)) {
       const parsed = JSON.parse(fs.readFileSync(CONFIG_FILE, "utf-8"));
-      const cfg = { ...defaultConfig, ...parsed };
+      const cfg = { ...defaultConfig, ...parsed, ...sanitizeSafetyConfig({ ...defaultConfig, ...parsed }) };
       if (!Array.isArray(cfg.hiddenGroups)) cfg.hiddenGroups = [];
       if (!Array.isArray(cfg.selectedGroups)) cfg.selectedGroups = [];
       const hiddenSet = new Set(cfg.hiddenGroups);
@@ -148,6 +172,10 @@ deliveryStore.prune();
 setInterval(() => deliveryStore.prune(), 3600000).unref();
 function saveMessageToStore(msg) { deliveryStore.save(msg); }
 
+const groupMetadataCache = new GroupMetadataCache({ ttlMs: SAFE_LIMITS.DEFAULT_META_TTL_MS });
+const sendRateTracker = new SendRateTracker(path.join(DATA_DIR, "send_rate_state.json"));
+const groupLeadTracker = new GroupLeadTracker(path.join(DATA_DIR, "leads.sqlite"));
+
 async function sendTrackedMessage(socket, jid, content, campaign = null) {
   return reliableSend({
     socket, store: deliveryStore, jid, content, campaign,
@@ -155,17 +183,15 @@ async function sendTrackedMessage(socket, jid, content, campaign = null) {
       userJid: socket.user.id, upload: socket.waUploadToServer, logger,
       messageId: generateMessageIDV2(socket.user.id),
     }),
-    prepareGroup: async (target) => {
-      // Redistribute the EXISTING sender key to current devices. Never delete
-      // the encryption/session keys. Baileys uses this same marker on retries.
-      await socket.authState.keys.set({ 'sender-key-memory': { [target]: null } });
-    },
+    useUserDevicesCache: true,
+    useCachedGroupMetadata: true,
   });
 }
 
 const msgRetryCounterCache = createRetryGuardCache({ maxRetries: 2, maxSize: 5000, maxExhausted: 2000 });
 const placeholderResendCache = createNoopPlaceholderCache();
 let activeSocketGuard = null;
+let activeCircuitBreaker = null;
 
 // ─── Estado Global WhatsApp & Grupos ─────────────────────────────────────────
 let waSocket = null;
@@ -177,6 +203,10 @@ let waName = null;
 let waInitPromise = null;
 let reconnectTimer = null;
 let consecutive405Count = 0;
+let reconnectAttemptCount = 0;
+let accountAlert = null;
+let lastGroupRefreshAt = 0;
+const recentGroupMetaLookup = new Map();
 let cachedGroups = [];
 
 // ─── Estado do Disparador Anti-Ban (Fila Humana com Rotação) ────────────────
@@ -206,6 +236,27 @@ function addCampaignLog(groupName, status, detail) {
 
 function acknowledgeSafetyPause() {
   campaignState.safetyReason = null;
+  if (activeCircuitBreaker) activeCircuitBreaker.resetStreaks();
+}
+
+function triggerSafetyPause(reason, stopImmediately = false) {
+  if (!campaignState.isRunning) return;
+  campaignState.safetyReason = reason;
+  if (stopImmediately) {
+    campaignState.shouldStop = true;
+    addCampaignLog("Sistema", "ERROR", `🛑 ${reason}`);
+  } else {
+    campaignState.isPaused = true;
+    addCampaignLog("Sistema", "WARN", `🛡️ Pausa automática de proteção: ${reason}`);
+  }
+  saveCampaignQueue();
+}
+
+function formatDurationShort(sec) {
+  const s = Math.max(0, Math.round(Number(sec) || 0));
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return m > 0 ? `${m}m ${String(rem).padStart(2, "0")}s` : `${rem}s`;
 }
 
 // Retorna o texto original sem qualquer alteração ou inserção de caracteres
@@ -361,10 +412,16 @@ async function resolveMissingGroupMetadata(groupsList) {
 }
 
 // Buscar todos os grupos em que o número conectado participa (100% dos grupos resolvidos)
-async function refreshGroups() {
+async function refreshGroups(force = false) {
   if (!waSocket || waStatus !== "CONNECTED") return cachedGroups;
+  const now = Date.now();
+  if (!force && cachedGroups.length > 0 && now - lastGroupRefreshAt < 60000) {
+    return cachedGroups;
+  }
   try {
     const all = await waSocket.groupFetchAllParticipating();
+    lastGroupRefreshAt = Date.now();
+    groupMetadataCache.seedFromParticipating(all);
     const map = new Map();
     const rawList = Object.values(all || {});
 
@@ -466,8 +523,6 @@ function isConnectionError(err) {
   );
 }
 
-let resumeInProgress = false;
-
 // Ao iniciar o servidor, recupera um disparo que estava em andamento
 {
   const pending = loadPendingCampaignQueue();
@@ -480,25 +535,10 @@ let resumeInProgress = false;
     campaignState.failedCount = Number(pending.failedCount) || 0;
     campaignState.skippedCount = Number(pending.skippedCount) || 0;
     campaignState.logs = Array.isArray(pending.logs) ? pending.logs : [];
-    campaignState.statusText = `🔁 Disparo interrompido em ${campaignState.sentCount}/${campaignState.totalGroups}. Retomando automaticamente assim que o WhatsApp conectar...`;
-    console.log(`📦 [DISPARO] Fila pendente encontrada (${pending.nextIndex}/${pending.orderedIds.length}). Será retomada ao conectar.`);
+    campaignState.statusText = `🔁 Disparo interrompido em ${campaignState.sentCount}/${campaignState.totalGroups}. Fila pendente. Use Parar para descartá-la antes de iniciar outra campanha.`;
+    console.log(`📦 [DISPARO] Fila pendente encontrada (${pending.nextIndex}/${pending.orderedIds.length}). Aguardando cancelamento no painel.`);
   }
 }
-async function tryResumePendingCampaign() {
-  if (resumeInProgress || campaignState.isRunning) return;
-  const q = loadPendingCampaignQueue();
-  if (!q) return;
-  resumeInProgress = true;
-  try {
-    console.log(`🔁 [DISPARO] Retomando disparo pendente ${q.id} a partir do grupo ${q.nextIndex + 1}/${q.orderedIds.length}...`);
-    await startHumanBroadcast({ targetGroupIds: q.orderedIds, source: q.source || "Painel Web", resume: q });
-  } catch (e) {
-    console.error("❌ Não foi possível retomar o disparo pendente:", e.message);
-  } finally {
-    resumeInProgress = false;
-  }
-}
-
 // Ao receber sinal de parada (pm2 restart/stop), salva a fila antes de sair
 for (const sig of ["SIGINT", "SIGTERM"]) {
   process.on(sig, () => {
@@ -604,6 +644,25 @@ async function startHumanBroadcast({ targetGroupIds, source = "Painel Web", resu
   (async () => {
     let adIndex = campaignQueue.adIndex || 0;
     let abortedForConnection = false;
+    activeCircuitBreaker = createCampaignCircuitBreaker({
+      maxConsecutiveFailures: 3,
+      maxConsecutiveUncertain: 2,
+    });
+    let batchSentCount = 0;
+    let sessionSentCount = 0;
+    let lastAdId = null;
+    let currentBatchTarget = computeNextBatchSize(appConfig.batchSize);
+
+    const setAccountPresence = async (presence) => {
+      try {
+        if (waSocket && waStatus === "CONNECTED") {
+          await waSocket.sendPresenceUpdate(presence);
+        }
+      } catch {}
+    };
+
+    await setAccountPresence("available");
+
     try {
       for (let i = startIndex; i < orderedIds.length; i++) {
         if (campaignState.shouldStop) {
@@ -612,10 +671,22 @@ async function startHumanBroadcast({ targetGroupIds, source = "Painel Web", resu
           break;
         }
 
-        // Aguarda enquanto estiver pausado
+        // Aguarda enquanto estiver pausado (manual ou pausa de segurança)
         while (campaignState.isPaused && !campaignState.shouldStop) {
-          campaignState.statusText = `Disparo pausado temporariamente (${campaignState.sentCount}/${orderedIds.length} enviados)...`;
+          campaignState.statusText = campaignState.safetyReason
+            ? `Pausado por segurança: ${campaignState.safetyReason}`
+            : `Disparo pausado temporariamente (${campaignState.sentCount}/${orderedIds.length} enviados)...`;
           await delay(1000);
+        }
+        if (campaignState.shouldStop) break;
+
+        // Janela de horário humano (08h às 21h Brasília): evita disparos de madrugada
+        while (!campaignState.shouldStop && appConfig.respectHumanHours !== false) {
+          const hrs = isWithinHumanHours({ enabled: true });
+          if (hrs.allowed) break;
+          await setAccountPresence("unavailable");
+          campaignState.statusText = `Fora do horário humano (${hrs.startHour}h às ${hrs.endHour}h). Aguardando janela segura...`;
+          await delay(15000);
         }
         if (campaignState.shouldStop) break;
 
@@ -630,37 +701,97 @@ async function startHumanBroadcast({ targetGroupIds, source = "Painel Web", resu
           continue;
         }
 
-        // Escolhe o anúncio da rodada (Round-Robin ou Random)
-        let chosenAd;
-        if (appConfig.rotationMode === "random") {
-          chosenAd = activeAds[Math.floor(Math.random() * activeAds.length)];
-        } else {
-          chosenAd = activeAds[adIndex % activeAds.length];
-          adIndex++;
+        // Proteção anti-spam por grupo: pula se o mesmo grupo recebeu oferta recentemente
+        const cooldownLeftSec = sendRateTracker.getGroupCooldownRemainingSec(
+          jid,
+          appConfig.groupCooldownHours
+        );
+        if (cooldownLeftSec > 0) {
+          campaignState.skippedCount = (campaignState.skippedCount || 0) + 1;
+          addCampaignLog(
+            groupName,
+            "WARN",
+            `Já recebeu oferta recentemente (aguardar ${formatDurationShort(cooldownLeftSec)}) — pulado para evitar denúncia de spam (${i + 1}/${orderedIds.length})`
+          );
+          campaignQueue.nextIndex = i + 1;
+          saveCampaignQueue();
+          if (i < orderedIds.length - 1 && !campaignState.shouldStop) await delay(300);
+          continue;
         }
-        if (!chosenAd) chosenAd = activeAds[0];
+
+        // Proteção de volume: respeita limites seguros por hora e por dia (24h)
+        while (!campaignState.shouldStop) {
+          const quota = sendRateTracker.checkQuota({
+            maxPerHour: appConfig.maxPerHour,
+            maxPerDay: appConfig.maxPerDay,
+          });
+          if (quota.allowed) break;
+
+          if (quota.code === "DAILY_LIMIT") {
+            triggerSafetyPause(quota.reason, false);
+            while (campaignState.isPaused && !campaignState.shouldStop) {
+              campaignState.statusText = `🛡️ ${quota.reason}`;
+              await delay(1000);
+            }
+            break;
+          }
+
+          if (quota.code === "HOURLY_LIMIT") {
+            const waitSec = Math.max(5, Math.min(quota.waitSec, 3600));
+            addCampaignLog(
+              "Sistema",
+              "WARN",
+              `⏳ ${quota.reason} Aguardando ${formatDurationShort(waitSec)} para continuar com segurança.`
+            );
+            for (let rem = waitSec; rem > 0 && !campaignState.shouldStop; rem--) {
+              while (campaignState.isPaused && !campaignState.shouldStop) {
+                campaignState.statusText = `Disparo pausado temporariamente (${campaignState.sentCount}/${orderedIds.length} enviados)...`;
+                await delay(1000);
+              }
+              if (campaignState.shouldStop) break;
+              campaignState.nextActionInSec = rem;
+              campaignState.statusText = `⏳ Limite horário atingido (${quota.stats.lastHourCount}/${appConfig.maxPerHour}). Retomando em ${formatDurationShort(rem)}...`;
+              await delay(1000);
+            }
+            campaignState.nextActionInSec = 0;
+            continue;
+          }
+          break;
+        }
+        if (campaignState.shouldStop) break;
+
+        // Escolhe o anúncio da rodada (nunca repete o mesmo anúncio em grupos consecutivos se houver 2+)
+        const picked = pickHumanAd(activeAds, {
+          rotationMode: appConfig.rotationMode,
+          adIndex,
+          lastAdId,
+        });
+        const chosenAd = picked.ad || activeAds[0];
+        adIndex = picked.nextAdIndex;
         if (!chosenAd) {
           throw new Error("Nenhum anúncio ativo encontrado para este disparo.");
         }
+        lastAdId = chosenAd.id;
         campaignState.currentAdName = chosenAd.name || "Anúncio";
 
         // Se o WhatsApp caiu, espera reconectar em vez de perder o grupo
         if (!(await waitForConnection(900, ` • próximo: "${groupName}"`))) {
           if (campaignState.shouldStop) break;
           abortedForConnection = true;
-          addCampaignLog("Sistema", "WARN", `WhatsApp ficou desconectado por muito tempo. Disparo salvo no grupo ${i + 1}/${orderedIds.length} e será retomado ao reconectar.`);
+          addCampaignLog("Sistema", "WARN", `WhatsApp ficou desconectado por muito tempo. Disparo salvo no grupo ${i + 1}/${orderedIds.length} e aguardando ação no painel.`);
           break;
         }
 
-        // Verifica em tempo real se o grupo está fechado (somente admins) antes de tentar enviar.
-        // Se estiver fechado, pula imediatamente e NÃO enfileira para reenviar depois.
-        let groupPermission = { allowed: true, reason: null, meta: null };
+        // Verifica permissão do grupo reutilizando cache fresco (evita duplicar IQ de groupMetadata)
+        let groupPermission = { allowed: true, reason: null, meta: null, rateLimited: false };
         for (let permAttempt = 1; permAttempt <= 2 && !campaignState.shouldStop; permAttempt++) {
           try {
             groupPermission = await checkGroupSendPermission({
               socket: waSocket,
               jid,
               cachedGroup: groupObjMap.get(jid) || null,
+              freshMeta: groupMetadataCache.getFresh(jid, 15 * 60 * 1000),
+              onMetadataFetched: (id, meta) => groupMetadataCache.set(id, meta),
               isConnectionError,
             });
             break;
@@ -682,6 +813,12 @@ async function startHumanBroadcast({ targetGroupIds, source = "Painel Web", resu
         }
         if (campaignState.shouldStop || abortedForConnection) break;
 
+        if (groupPermission.rateLimited) {
+          triggerSafetyPause("WhatsApp retornou limite de taxa (429) ao consultar metadados do grupo. Aguarde alguns minutos antes de retomar.");
+          i--; // reavalia este grupo quando o usuário retomar
+          continue;
+        }
+
         if (groupPermission.meta) {
           const cachedObj = groupObjMap.get(jid);
           if (cachedObj) {
@@ -701,33 +838,13 @@ async function startHumanBroadcast({ targetGroupIds, source = "Painel Web", resu
           continue;
         }
 
-        // Até 3 tentativas por grupo quando o erro for de conexão
+        // Até 2 tentativas por grupo quando o erro for puramente de conexão antes do envio
         let delivered = false;
+        let skippedByAccess = false;
         let lastErr = null;
-        for (let attempt = 1; attempt <= 3 && !delivered && !campaignState.shouldStop; attempt++) {
+        for (let attempt = 1; attempt <= 2 && !delivered && !campaignState.shouldStop; attempt++) {
           try {
-            // 1. Simular digitação humana
-            if (appConfig.simulateTyping && attempt === 1) {
-              const typingSec = randomInt(3, 6);
-              campaignState.statusText = `Digitando no grupo "${groupName}" (${i + 1}/${orderedIds.length}) usando [${chosenAd.name}]...`;
-              try {
-                await waSocket.sendPresenceUpdate("composing", jid);
-              } catch (e) {}
-
-              for (let s = typingSec; s > 0; s--) {
-                if (campaignState.shouldStop) break;
-                campaignState.nextActionInSec = s;
-                await delay(1000);
-              }
-
-              try {
-                await waSocket?.sendPresenceUpdate("paused", jid);
-              } catch (e) {}
-            }
-
-            if (campaignState.shouldStop) break;
-
-            // 2. Texto original exato digitado pelo usuário (sem qualquer alteração)
+            // 1. Pausa orgânica ao abrir o grupo + digitação proporcional ao tamanho do texto
             const finalCaption = typeof chosenAd.caption === "string" ? chosenAd.caption : "";
             const imgParsed = parseImageData(chosenAd.imageBase64);
 
@@ -738,11 +855,43 @@ async function startHumanBroadcast({ targetGroupIds, source = "Painel Web", resu
               break;
             }
 
+            if (attempt === 1) {
+              await delay(randomInt(450, 1300));
+            }
+            if (campaignState.shouldStop) break;
+
+            const typingPlan = attempt === 1
+              ? computeTypingPlan(appConfig.simulateTyping, finalCaption.length)
+              : { shouldType: false, durationSec: 0, postPauseMs: 0 };
+            if (typingPlan.shouldType) {
+              campaignState.statusText = `Digitando no grupo "${groupName}" (${i + 1}/${orderedIds.length}) usando [${chosenAd.name}]...`;
+              try {
+                await waSocket.sendPresenceUpdate("composing", jid);
+              } catch (e) {}
+
+              for (let s = typingPlan.durationSec; s > 0; s--) {
+                if (campaignState.shouldStop) break;
+                campaignState.nextActionInSec = s;
+                await delay(1000);
+              }
+
+              try {
+                await waSocket?.sendPresenceUpdate("paused", jid);
+              } catch (e) {}
+            }
+
+            // Pequena hesitação natural antes de apertar Enviar (evita disparo no mesmo ms do "paused")
+            if (typingPlan.postPauseMs > 0 && !campaignState.shouldStop) {
+              await delay(typingPlan.postPauseMs);
+            }
+
+            if (campaignState.shouldStop) break;
+
             if (!waSocket || waStatus !== "CONNECTED") {
               throw new Error("Connection Closed");
             }
 
-            // 3. Enviar imagem ou texto
+            // 3. Enviar imagem ou texto (usando cache de dispositivos e metadados padrão do WhatsApp)
             campaignState.statusText = `Enviando para "${groupName}" (${i + 1}/${orderedIds.length}) • ${chosenAd.name}${attempt > 1 ? ` (tentativa ${attempt})` : ""}...`;
             let sentMsg;
             if (imgParsed && imgParsed.buffer) {
@@ -759,10 +908,16 @@ async function startHumanBroadcast({ targetGroupIds, source = "Painel Web", resu
             saveMessageToStore(sentMsg);
             delivered = true;
           } catch (sendErr) {
+            const rawErr = sendErr.originalError || sendErr.cause || sendErr;
             lastErr = sendErr;
+            if (isGroupAccessDeniedError(rawErr)) {
+              skippedByAccess = true;
+              groupMetadataCache.invalidate(jid);
+              break;
+            }
             if (sendErr.deliveryUncertain || sendErr.storageFailure) {
               break;
-            } else if (attempt < 3 && isConnectionError(sendErr)) {
+            } else if (attempt < 2 && isConnectionError(rawErr)) {
               console.warn(`⚠️ [DISPARO] Falha de conexão em "${groupName}" (tentativa ${attempt}). Aguardando reconectar...`);
               await delay(3000);
               const ok = await waitForConnection(900, ` • reenviando "${groupName}"`);
@@ -775,22 +930,48 @@ async function startHumanBroadcast({ targetGroupIds, source = "Painel Web", resu
 
         if (delivered) {
           campaignState.sentCount++;
+          batchSentCount++;
+          sessionSentCount++;
+          sendRateTracker.recordSend(jid, campaignState.id);
+          groupLeadTracker.recordGroupSend(jid);
+          activeCircuitBreaker.recordSuccess();
           addCampaignLog(
             groupName,
             "INFO",
             `Submetido ao WhatsApp; recebimento pendente [${chosenAd.name}] (${campaignState.sentCount}/${orderedIds.length})`
           );
           console.log(`✅ [DISPARO ${campaignState.sentCount}/${orderedIds.length}] Enviado para ${groupName} com ${chosenAd.name}`);
+        } else if (skippedByAccess) {
+          campaignState.skippedCount = (campaignState.skippedCount || 0) + 1;
+          addCampaignLog(groupName, "WARN", `Grupo fechado ou sem permissão no envio — pulado (${i + 1}/${orderedIds.length})`);
         } else if (!campaignState.shouldStop) {
-          if (lastErr && !lastErr.deliveryUncertain && isConnectionError(lastErr) && (!waSocket || waStatus !== "CONNECTED")) {
-            // Não conta como falha: mantém o grupo na fila para retomar depois
+          const rawErr = lastErr?.originalError || lastErr?.cause || lastErr;
+          if (lastErr && !lastErr.deliveryUncertain && isConnectionError(rawErr) && (!waSocket || waStatus !== "CONNECTED")) {
+            // Não conta como falha: mantém o grupo na fila para ação do usuário
             abortedForConnection = true;
-            addCampaignLog("Sistema", "WARN", `Conexão perdida. Disparo salvo no grupo ${i + 1}/${orderedIds.length} e será retomado ao reconectar.`);
+            addCampaignLog("Sistema", "WARN", `Conexão perdida. Disparo salvo no grupo ${i + 1}/${orderedIds.length} e aguardando ação no painel.`);
             break;
           }
           campaignState.failedCount++;
-          addCampaignLog(groupName, "ERROR", `Falha: ${lastErr?.message || "erro desconhecido"}`);
-          console.error(`❌ [ERRO DISPARO] ${groupName}:`, lastErr?.message);
+          addCampaignLog(groupName, "ERROR", `Falha: ${rawErr?.message || lastErr?.message || "erro desconhecido"}`);
+          console.error(`❌ [ERRO DISPARO] ${groupName}:`, rawErr?.message || lastErr?.message);
+
+          // Circuit breaker: pausa/interrompe automaticamente em 429, alertas de restrição ou falhas em sequência
+          const cb = activeCircuitBreaker.recordFailure(rawErr || lastErr);
+          if (cb.trip) {
+            if (cb.severity === "STOP") {
+              accountAlert = {
+                level: "danger",
+                code: rawErr?.data || rawErr?.status || 0,
+                message: cb.reason,
+                at: new Date().toISOString(),
+              };
+              triggerSafetyPause(cb.reason, true);
+              break;
+            } else {
+              triggerSafetyPause(cb.reason, false);
+            }
+          }
         }
 
         if (campaignState.shouldStop && !delivered) break;
@@ -800,25 +981,57 @@ async function startHumanBroadcast({ targetGroupIds, source = "Painel Web", resu
         campaignQueue.adIndex = adIndex;
         saveCampaignQueue();
 
-        // 4. Intervalo aleatório anti-ban entre grupos (com limites seguros)
+        // 4. Pausa de Lote ("descanso humano") ou intervalo natural entre grupos
         if (i < orderedIds.length - 1 && !campaignState.shouldStop) {
-          const minDelay = Math.max(5, Number(appConfig.minDelaySec) || 15);
-          const maxDelay = Math.max(minDelay, Number(appConfig.maxDelaySec) || 30);
-          const waitSec = randomInt(minDelay, maxDelay);
           const nextName = groupMap.get(orderedIds[i + 1]) || orderedIds[i + 1];
 
-          for (let remaining = waitSec; remaining > 0; remaining--) {
-            if (campaignState.shouldStop) break;
+          if (delivered && currentBatchTarget > 0 && batchSentCount >= currentBatchTarget) {
+            const batchPauseSec = computeBatchPauseSec(
+              appConfig.batchPauseMinSec,
+              appConfig.batchPauseMaxSec
+            );
+            addCampaignLog(
+              "Sistema",
+              "INFO",
+              `☕ Pausa de segurança do lote (${batchSentCount} envios concluídos): descansando ${formatDurationShort(batchPauseSec)} para manter ritmo humano.`
+            );
+            batchSentCount = 0;
+            currentBatchTarget = computeNextBatchSize(appConfig.batchSize);
 
-            while (campaignState.isPaused && !campaignState.shouldStop) {
-              campaignState.statusText = `Disparo pausado temporariamente (${campaignState.sentCount}/${orderedIds.length} enviados)...`;
+            await setAccountPresence("unavailable");
+            for (let remaining = batchPauseSec; remaining > 0; remaining--) {
+              if (campaignState.shouldStop) break;
+              while (campaignState.isPaused && !campaignState.shouldStop) {
+                campaignState.statusText = campaignState.safetyReason
+                  ? `Pausado por segurança: ${campaignState.safetyReason}`
+                  : `Disparo pausado temporariamente (${campaignState.sentCount}/${orderedIds.length} enviados)...`;
+                await delay(1000);
+              }
+              if (campaignState.shouldStop) break;
+              campaignState.nextActionInSec = remaining;
+              campaignState.statusText = `Descanso de lote (${formatDurationShort(remaining)}) antes do próximo grupo ("${nextName}")...`;
               await delay(1000);
             }
-            if (campaignState.shouldStop) break;
+            if (!campaignState.shouldStop) await setAccountPresence("available");
+          } else {
+            const rawWaitSec = computeNaturalDelaySec(appConfig.minDelaySec, appConfig.maxDelaySec);
+            const waitSec = applyWarmupDelay(rawWaitSec, sessionSentCount);
 
-            campaignState.nextActionInSec = remaining;
-            campaignState.statusText = `Intervalo humano anti-ban (${remaining}s) antes do próximo envio ("${nextName}")...`;
-            await delay(1000);
+            for (let remaining = waitSec; remaining > 0; remaining--) {
+              if (campaignState.shouldStop) break;
+
+              while (campaignState.isPaused && !campaignState.shouldStop) {
+                campaignState.statusText = campaignState.safetyReason
+                  ? `🛡️ Pausado por segurança: ${campaignState.safetyReason}`
+                  : `Disparo pausado temporariamente (${campaignState.sentCount}/${orderedIds.length} enviados)...`;
+                await delay(1000);
+              }
+              if (campaignState.shouldStop) break;
+
+              campaignState.nextActionInSec = remaining;
+              campaignState.statusText = `Intervalo seguro entre envios (${formatDurationShort(remaining)}) antes do próximo ("${nextName}")...`;
+              await delay(1000);
+            }
           }
         }
       }
@@ -827,15 +1040,17 @@ async function startHumanBroadcast({ targetGroupIds, source = "Painel Web", resu
       addCampaignLog("Sistema", "ERROR", `Erro inesperado: ${loopErr?.message || loopErr}. Progresso salvo.`);
       abortedForConnection = true;
     } finally {
+      await setAccountPresence("unavailable");
+      activeCircuitBreaker = null;
       campaignState.isRunning = false;
       campaignState.nextActionInSec = 0;
       campaignState.currentGroupName = null;
       campaignState.currentAdName = null;
 
       if (abortedForConnection && !campaignState.shouldStop) {
-        // Mantém a fila salva para retomar automaticamente quando reconectar
+        // Mantém a fila salva disponível para retomada manual ou cancelamento
         saveCampaignQueue();
-        campaignState.statusText = `⏸️ Disparo salvo em ${campaignState.sentCount}/${orderedIds.length}. Será retomado automaticamente ao reconectar.`;
+        campaignState.statusText = `⏸️ Disparo salvo em ${campaignState.sentCount}/${orderedIds.length}. Use "Retomar Fila" ou "Parar" no painel.`;
         return;
       }
       campaignState.isPaused = false;
@@ -921,10 +1136,12 @@ async function initWhatsApp(forceReset = false) {
         maxMsgRetryCount: 2,
         placeholderResendCache,
         shouldIgnoreJid: (jid) => jid === "status@broadcast" || String(jid || "").endsWith("@newsletter"),
-        browser: ["WhatsApp Cledson", "Chrome", "124.0.0.0"],
+        browser: Browsers.ubuntu("Chrome"),
+        countryCode: "BR",
         syncFullHistory: false,
         markOnlineOnConnect: false,
         generateHighQualityLinkPreview: true,
+        cachedGroupMetadata: async (jid) => groupMetadataCache.get(jid),
         getMessage: async (key) => deliveryStore.get(key, true),
       });
 
@@ -937,7 +1154,19 @@ async function initWhatsApp(forceReset = false) {
       });
       sock.ev.on("creds.update", saveCreds);
       sock.ev.on("messages.update", (updates) => {
-        for (const { key, update } of updates) deliveryStore.update(key, update.status);
+        for (const { key, update } of updates) {
+          deliveryStore.update(key, update.status);
+          if (
+            update?.status === 0 &&
+            key?.fromMe &&
+            campaignState.isRunning &&
+            !campaignState.isPaused &&
+            activeCircuitBreaker
+          ) {
+            const cb = activeCircuitBreaker.recordServerRejection(key.remoteJid);
+            if (cb.trip) triggerSafetyPause(cb.reason, false);
+          }
+        }
       });
       sock.ev.on("message-receipt.update", (updates) => {
         deliveryStore.db.transaction(() => {
@@ -949,18 +1178,39 @@ async function initWhatsApp(forceReset = false) {
         })();
       });
 
-      // ─── Detecção Automática e Instantânea de Novos Grupos (100% sem fantasmas) ───
-      // 1. Quando você entra em um grupo ou alguém te adiciona
+      // ─── Detecção Automática de Novos Grupos (com throttle para evitar tempestades de IQ) ───
+      const canLookupGroupMeta = (jid) => {
+        const now = Date.now();
+        const prev = recentGroupMetaLookup.get(jid) || 0;
+        if (now - prev < 10 * 60 * 1000) return false;
+        recentGroupMetaLookup.set(jid, now);
+        if (recentGroupMetaLookup.size > 1000) {
+          const oldest = recentGroupMetaLookup.keys().next().value;
+          if (oldest !== undefined) recentGroupMetaLookup.delete(oldest);
+        }
+        return true;
+      };
+
+      // 1. Quando participantes mudam: invalida cache do grupo e só busca metadados quando NÓS entramos
       sock.ev.on("group-participants.update", async (event) => {
         try {
           const { id, action, participants } = event;
+          if (!id) return;
+          groupMetadataCache.invalidate(id);
           const myJid = waSocket?.user?.id?.split(":")[0];
-          const addedMe = Array.isArray(participants) && participants.some((p) => p.includes(myJid));
-          if (action === "add" && (addedMe || !cachedGroups.some((g) => g.id === id))) {
+          const myLid = waSocket?.user?.lid?.split(":")[0];
+          const addedMe =
+            Array.isArray(participants) &&
+            participants.some((p) => {
+              const str = String(p || "");
+              return (myJid && str.includes(myJid)) || (myLid && str.includes(myLid));
+            });
+          if (action === "add" && addedMe && canLookupGroupMeta(id)) {
             console.log(`🔔 [AUTO-SYNC] Novo grupo detectado via evento de participantes: ${id}`);
-            await delay(1500); // aguarda Baileys atualizar metadados
+            await delay(1500);
             try {
               const meta = await waSocket.groupMetadata(id);
+              groupMetadataCache.set(id, meta);
               const formatted = formatGroupObject(meta);
               if (formatted) {
                 cachedGroups = cachedGroups.filter((g) => g.id !== formatted.id);
@@ -969,7 +1219,7 @@ async function initWhatsApp(forceReset = false) {
                 console.log(`✅ [AUTO-SYNC] Grupo adicionado automaticamente ao sistema: "${formatted.subject}" (${formatted.size} membros)`);
               }
             } catch (metaErr) {
-              await refreshGroups().catch(() => {});
+              await refreshGroups(false).catch(() => {});
             }
           }
         } catch (e) {
@@ -977,18 +1227,19 @@ async function initWhatsApp(forceReset = false) {
         }
       });
 
-      // 2. Quando um novo chat aparece ou é criado
+      // 2. Quando um novo chat aparece (evita burst de groupMetadata em lotes de sincronização)
       sock.ev.on("chats.upsert", async (newChats) => {
         try {
-          if (!Array.isArray(newChats)) return;
+          if (!Array.isArray(newChats) || newChats.length === 0 || newChats.length > 3) return;
           for (const chat of newChats) {
             const jid = chat.id;
             if (!jid) continue;
-            if (jid.endsWith("@g.us") && !cachedGroups.some((g) => g.id === jid)) {
+            if (jid.endsWith("@g.us") && !cachedGroups.some((g) => g.id === jid) && canLookupGroupMeta(jid)) {
               console.log(`🔔 [AUTO-SYNC] Novo chat de grupo detectado: ${jid}`);
               await delay(1200);
               try {
                 const meta = await waSocket.groupMetadata(jid);
+                groupMetadataCache.set(jid, meta);
                 const formatted = formatGroupObject(meta);
                 if (formatted) {
                   cachedGroups = cachedGroups.filter((g) => g.id !== formatted.id);
@@ -997,7 +1248,7 @@ async function initWhatsApp(forceReset = false) {
                   console.log(`✅ [AUTO-SYNC] Grupo sincronizado automaticamente: "${formatted.subject}"`);
                 }
               } catch (metaErr) {
-                await refreshGroups().catch(() => {});
+                // Evita disparar groupFetchAllParticipating em massa
               }
             }
           }
@@ -1012,6 +1263,7 @@ async function initWhatsApp(forceReset = false) {
           if (!Array.isArray(updates)) return;
           for (const u of updates) {
             if (!u.id) continue;
+            groupMetadataCache.applyGroupUpdate(u);
             const existing = cachedGroups.find((g) => g.id === u.id);
             if (!existing) continue;
             if (u.subject) {
@@ -1025,12 +1277,18 @@ async function initWhatsApp(forceReset = false) {
         } catch (e) {}
       });
 
-      // Comandos pelo próprio celular
-      sock.ev.on("messages.upsert", async ({ messages }) => {
+      // Comandos pelo próprio celular + rastreamento de clientes que chamam no privado
+      sock.ev.on("messages.upsert", async ({ messages, type }) => {
         if (!Array.isArray(messages)) return;
         for (const m of messages) {
           saveMessageToStore(m);
-          if (!m.key?.fromMe || !m.message) continue;
+          if (type === "notify" && m.key && !m.key.fromMe && m.message) {
+            try {
+              groupLeadTracker.recordIncomingPrivateMessage(m, groupMetadataCache);
+            } catch {}
+            continue;
+          }
+          if (type !== "notify" || !m.key?.fromMe || !m.message) continue;
           const remoteJid = m.key.remoteJid || "";
           if (remoteJid.endsWith("@g.us") || remoteJid.includes("broadcast")) continue;
 
@@ -1092,7 +1350,7 @@ async function initWhatsApp(forceReset = false) {
                 source: "Comando WhatsApp (#disparar)",
               });
               await sock.sendMessage(remoteJid, {
-                text: `🚀 *Disparo Humano Mesclado Iniciado!*\n\n📦 *Grupos ativos:* ${validGroups.length}\n🎯 *Modo de rotação:* ${appConfig.rotationMode}\n⏱️ *Intervalo Anti-Ban:* ${appConfig.minDelaySec}s a ${appConfig.maxDelaySec}s\n🔒 *Grupos ocultos:* ${appConfig.hiddenGroups?.length || 0} (blindados contra disparos)\n\n_(Envie *#parar* a qualquer momento para cancelar)_`,
+                text: `🚀 *Disparo Humano Mesclado Iniciado!*\n\n📦 *Grupos ativos:* ${validGroups.length}\n🎯 *Modo de rotação:* ${appConfig.rotationMode}\n⏱️ *Intervalo entre envios:* ${appConfig.minDelaySec}s a ${appConfig.maxDelaySec}s\n🔒 *Grupos ocultos:* ${appConfig.hiddenGroups?.length || 0} (blindados contra disparos)\n\n_(Envie *#parar* a qualquer momento para cancelar)_`,
               });
             } catch (err) {
               await sock.sendMessage(remoteJid, { text: `❌ Erro ao iniciar disparo: ${err.message}` });
@@ -1116,7 +1374,8 @@ async function initWhatsApp(forceReset = false) {
 
         if (connection === "close") {
           const code = lastDisconnect?.error?.output?.statusCode;
-          const reconnect = code !== DisconnectReason.loggedOut;
+          reconnectAttemptCount++;
+          const decision = classifyDisconnect(code, lastDisconnect?.error, reconnectAttemptCount);
           waSocket = null;
           waInitPromise = null;
           waStatus = "DISCONNECTED";
@@ -1126,34 +1385,47 @@ async function initWhatsApp(forceReset = false) {
           waName = null;
 
           if (reconnectTimer) clearTimeout(reconnectTimer);
-          if (reconnect) {
+
+          if (decision.isDanger) {
+            accountAlert = {
+              level: "danger",
+              code: decision.code,
+              message: decision.reason,
+              at: new Date().toISOString(),
+            };
+            if (campaignState.isRunning) {
+              triggerSafetyPause(decision.reason, false);
+            }
+          }
+
+          if (decision.shouldReconnect) {
             if (code === 405) {
               consecutive405Count++;
-              const backoffMs = Math.min(30000, 4000 * consecutive405Count);
-              console.log(`⚠️ [WHATSAPP] Conexão encerrada (código 405 — versão rejeitada). Atualizando versão e reconectando em ${Math.round(backoffMs / 1000)}s...`);
-              reconnectTimer = setTimeout(() => {
-                reconnectTimer = null;
-                initWhatsApp().catch((err) => console.error("Erro na reconexão:", err));
-              }, backoffMs);
             } else {
               consecutive405Count = 0;
-              console.log(`⚠️ [WHATSAPP] Conexão encerrada (código ${code || 'desconhecido'}). Reconectando em 3s...`);
-              reconnectTimer = setTimeout(() => {
-                reconnectTimer = null;
-                initWhatsApp().catch((err) => console.error("Erro na reconexão:", err));
-              }, 3000);
             }
-          } else {
+            const waitSec = Math.max(1, Math.round(decision.backoffMs / 1000));
+            console.log(`⚠️ [WHATSAPP] ${decision.reason} Reconectando em ${waitSec}s (tentativa ${reconnectAttemptCount})...`);
+            reconnectTimer = setTimeout(() => {
+              reconnectTimer = null;
+              initWhatsApp().catch((err) => console.error("Erro na reconexão:", err));
+            }, decision.backoffMs);
+          } else if (decision.resetSession) {
             consecutive405Count = 0;
-            console.log("⚠️ [WHATSAPP] Sessão desconectada pelo usuário. Resetando sessão...");
+            console.log(`⚠️ [WHATSAPP] ${decision.reason} Resetando sessão para novo pareamento...`);
             try { fs.rmSync(SESSION_DIR, { recursive: true, force: true }); } catch (e) {}
             reconnectTimer = setTimeout(() => {
               reconnectTimer = null;
               initWhatsApp().catch((err) => console.error("Erro ao reiniciar após logout:", err));
-            }, 2000);
+            }, 4000);
+          } else {
+            consecutive405Count = 0;
+            console.error(`🛑 [WHATSAPP ALERTA] ${decision.reason}`);
           }
         } else if (connection === "open") {
           consecutive405Count = 0;
+          reconnectAttemptCount = 0;
+          accountAlert = null;
           if (reconnectTimer) {
             clearTimeout(reconnectTimer);
             reconnectTimer = null;
@@ -1164,11 +1436,7 @@ async function initWhatsApp(forceReset = false) {
           waUser = (sock.user?.id || "").split(":")[0];
           waName = sock.user?.name || "Cledson";
           console.log("✅ [WHATSAPP CLEDSON] Conectado:", waUser, waName);
-          setTimeout(() => refreshGroups().catch(() => {}), 2000);
-          // Se havia um disparo interrompido (queda/reinício), retoma de onde parou
-          setTimeout(() => {
-            if (waStatus === "CONNECTED") tryResumePendingCampaign().catch(() => {});
-          }, 12000);
+          setTimeout(() => refreshGroups(true).catch(() => {}), 2000);
         }
       });
 
@@ -1231,12 +1499,23 @@ app.get("/ad-image/:id", (req, res) => {
 // GET /status
 app.get("/status", (req, res) => {
   const includeInit = req.query.init === "1";
+  const rateStats = sendRateTracker.getStats();
   const payload = {
     status: waStatus,
     user: waUser,
     name: waName,
     hasQr: !!waQrCode,
     qrCodeDataUrl: waQrCode,
+    accountAlert,
+    safety: {
+      ...rateStats,
+      maxPerHour: appConfig.maxPerHour,
+      maxPerDay: appConfig.maxPerDay,
+      batchSize: appConfig.batchSize,
+      batchPauseMinSec: appConfig.batchPauseMinSec,
+      batchPauseMaxSec: appConfig.batchPauseMaxSec,
+      groupCooldownHours: appConfig.groupCooldownHours,
+    },
     delivery: deliveryStore.summary(campaignState.id || appConfig.history[0]?.id),
     recovery: deliveryStore.diagnostics(),
     campaign: { ...campaignState, hasPending: !campaignState.isRunning && !!campaignQueue },
@@ -1245,6 +1524,13 @@ app.get("/status", (req, res) => {
     payload.config = {
       minDelaySec: appConfig.minDelaySec,
       maxDelaySec: appConfig.maxDelaySec,
+      batchSize: appConfig.batchSize,
+      batchPauseMinSec: appConfig.batchPauseMinSec,
+      batchPauseMaxSec: appConfig.batchPauseMaxSec,
+      maxPerHour: appConfig.maxPerHour,
+      maxPerDay: appConfig.maxPerDay,
+      groupCooldownHours: appConfig.groupCooldownHours,
+      respectHumanHours: appConfig.respectHumanHours !== false,
       shuffleGroups: appConfig.shuffleGroups,
       simulateTyping: appConfig.simulateTyping,
       rotationMode: appConfig.rotationMode,
@@ -1306,13 +1592,27 @@ app.get("/test-fetch-meta", async (req, res) => {
 app.get("/groups", async (req, res) => {
   const force = req.query.refresh === "1";
   if (force || cachedGroups.length === 0) {
-    await refreshGroups();
+    await refreshGroups(force);
   }
   res.json({
     groups: cachedGroups,
     selectedGroups: appConfig.selectedGroups || [],
     hiddenGroups: appConfig.hiddenGroups || [],
   });
+});
+
+// GET /leads/ranking — ranking de grupos por número de pessoas que chamaram no privado
+app.get("/leads/ranking", async (req, res) => {
+  if (cachedGroups.length === 0 && waStatus === "CONNECTED") {
+    await refreshGroups(false).catch(() => {});
+  }
+  const sort = req.query.sort === "most" ? "most" : "least";
+  const ranking = groupLeadTracker.getRanking({
+    groups: cachedGroups,
+    hiddenIds: appConfig.hiddenGroups || [],
+    sort,
+  });
+  res.json({ success: true, sort, ...ranking });
 });
 
 // POST /groups/leave
@@ -1325,50 +1625,72 @@ app.post("/groups/leave", async (req, res) => {
     return res.status(503).json({ success: false, error: "WhatsApp não conectado" });
   }
 
+  if (groupIds.some(id => typeof id !== "string" || !/^[0-9]+(?:-[0-9]+)?@g\.us$/.test(id))) {
+    return res.status(400).json({ success: false, error: "Identificador de grupo inválido" });
+  }
+  const socket = waSocket;
   const results = [];
-  for (const jid of groupIds) {
-    const groupObj = cachedGroups.find((g) => g.id === jid);
-    const groupName = groupObj ? groupObj.subject : jid;
-    let leftOk = false;
-    let deletedOk = false;
-    let errorMsg = null;
-
+  for (const jid of new Set(groupIds)) {
+    const name = cachedGroups.find(g => g.id === jid)?.subject || jid;
+    let error = null;
     try {
-      await waSocket.groupLeave(jid);
-      leftOk = true;
+      await socket.groupLeave(jid);
     } catch (err) {
-      errorMsg = err.message;
+      error = err.message || "Falha ao solicitar saída";
     }
-
-    await delay(800);
-
-    try {
-      await waSocket.chatModify(
-        {
-          delete: true,
-          lastMessages: [{ key: { remoteJid: jid, fromMe: true, id: "1" }, messageTimestamp: Math.floor(Date.now() / 1000) }],
-        },
-        jid
-      );
-      deletedOk = true;
-    } catch (delErr) {}
-
-    cachedGroups = cachedGroups.filter((g) => g.id !== jid);
-    appConfig.selectedGroups = (appConfig.selectedGroups || []).filter((id) => id !== jid);
-    appConfig.hiddenGroups = (appConfig.hiddenGroups || []).filter((id) => id !== jid);
-
-    results.push({ jid, name: groupName, leftOk, deletedOk, error: errorMsg });
+    results.push({ jid, name, leftOk: false, deletedOk: false, error });
     await delay(1000);
   }
 
-  saveConfig();
-  await refreshGroups().catch(() => {});
-  res.json({ success: true, results, remainingGroups: cachedGroups.length });
+  let participating;
+  try {
+    participating = await socket.groupFetchAllParticipating();
+  } catch {
+    // A consulta pode falhar mesmo quando o pedido de saída foi recebido.
+  }
+  const verified = participating && typeof participating === "object" &&
+    !Array.isArray(participating) && socket === waSocket && waStatus === "CONNECTED";
+  for (const result of results) {
+    if (!verified) {
+      result.status = "unconfirmed";
+      result.error ||= "Não foi possível confirmar a participação no WhatsApp";
+    } else if (Object.hasOwn(participating, result.jid)) {
+      result.status = "still_member";
+      result.error ||= "O WhatsApp ainda lista a conta neste grupo";
+    } else {
+      result.status = "no_longer_member";
+      result.leftOk = true;
+      result.error = null;
+    }
+  }
+
+  const absent = new Set(results.filter(r => r.leftOk).map(r => r.jid));
+  if (absent.size) {
+    cachedGroups = cachedGroups.filter(g => !absent.has(g.id));
+    appConfig.selectedGroups = (appConfig.selectedGroups || []).filter(id => !absent.has(id));
+    appConfig.hiddenGroups = (appConfig.hiddenGroups || []).filter(id => !absent.has(id));
+    saveConfig();
+  }
+  res.json({ success: results.every(r => r.leftOk), results, remainingGroups: cachedGroups.length });
 });
 
-// POST /config
-app.post("/config", (req, res) => {
-  const { selectedGroups, hiddenGroups, minDelaySec, maxDelaySec, shuffleGroups, simulateTyping, rotationMode } = req.body;
+function applyIncomingConfig(body = {}) {
+  const {
+    selectedGroups,
+    hiddenGroups,
+    minDelaySec,
+    maxDelaySec,
+    batchSize,
+    batchPauseMinSec,
+    batchPauseMaxSec,
+    maxPerHour,
+    maxPerDay,
+    groupCooldownHours,
+    shuffleGroups,
+    simulateTyping,
+    rotationMode,
+  } = body;
+
   if (Array.isArray(hiddenGroups)) {
     appConfig.hiddenGroups = hiddenGroups;
   }
@@ -1376,12 +1698,26 @@ app.post("/config", (req, res) => {
     const hiddenSet = new Set(appConfig.hiddenGroups || []);
     appConfig.selectedGroups = selectedGroups.filter((id) => !hiddenSet.has(id));
   }
-  if (typeof minDelaySec === "number" && minDelaySec >= 5) appConfig.minDelaySec = minDelaySec;
-  if (typeof maxDelaySec === "number" && maxDelaySec >= appConfig.minDelaySec) appConfig.maxDelaySec = maxDelaySec;
+  const mergedSafety = sanitizeSafetyConfig({
+    minDelaySec: minDelaySec !== undefined ? minDelaySec : appConfig.minDelaySec,
+    maxDelaySec: maxDelaySec !== undefined ? maxDelaySec : appConfig.maxDelaySec,
+    batchSize: batchSize !== undefined ? batchSize : appConfig.batchSize,
+    batchPauseMinSec: batchPauseMinSec !== undefined ? batchPauseMinSec : appConfig.batchPauseMinSec,
+    batchPauseMaxSec: batchPauseMaxSec !== undefined ? batchPauseMaxSec : appConfig.batchPauseMaxSec,
+    maxPerHour: maxPerHour !== undefined ? maxPerHour : appConfig.maxPerHour,
+    maxPerDay: maxPerDay !== undefined ? maxPerDay : appConfig.maxPerDay,
+    groupCooldownHours: groupCooldownHours !== undefined ? groupCooldownHours : appConfig.groupCooldownHours,
+  });
+  Object.assign(appConfig, mergedSafety);
+  if (typeof body.respectHumanHours === "boolean") appConfig.respectHumanHours = body.respectHumanHours;
   if (typeof shuffleGroups === "boolean") appConfig.shuffleGroups = shuffleGroups;
   if (typeof simulateTyping === "boolean") appConfig.simulateTyping = simulateTyping;
   if (rotationMode === "round_robin" || rotationMode === "random") appConfig.rotationMode = rotationMode;
+}
 
+// POST /config
+app.post("/config", (req, res) => {
+  applyIncomingConfig(req.body || {});
   saveConfig();
   res.json({ success: true, config: appConfig });
 });
@@ -1400,22 +1736,13 @@ app.post("/ads", (req, res) => {
 // POST /broadcast — dispara a rotação mesclada nos grupos
 app.post("/broadcast", async (req, res) => {
   try {
-    const { ads, selectedGroups, hiddenGroups, minDelaySec, maxDelaySec, shuffleGroups, simulateTyping, rotationMode } = req.body;
+    const { ads } = req.body || {};
 
     if (Array.isArray(ads)) {
       appAds = mergeIncomingAds(ads);
       saveAds();
     }
-    if (Array.isArray(hiddenGroups)) appConfig.hiddenGroups = hiddenGroups;
-    if (Array.isArray(selectedGroups)) {
-      const hiddenSet = new Set(appConfig.hiddenGroups || []);
-      appConfig.selectedGroups = selectedGroups.filter((id) => !hiddenSet.has(id));
-    }
-    if (typeof minDelaySec === "number" && minDelaySec >= 5) appConfig.minDelaySec = minDelaySec;
-    if (typeof maxDelaySec === "number" && maxDelaySec >= appConfig.minDelaySec) appConfig.maxDelaySec = maxDelaySec;
-    if (typeof shuffleGroups === "boolean") appConfig.shuffleGroups = shuffleGroups;
-    if (typeof simulateTyping === "boolean") appConfig.simulateTyping = simulateTyping;
-    if (rotationMode === "round_robin" || rotationMode === "random") appConfig.rotationMode = rotationMode;
+    applyIncomingConfig(req.body || {});
     saveConfig();
 
     const state = await startHumanBroadcast({
@@ -1423,6 +1750,27 @@ app.post("/broadcast", async (req, res) => {
       source: "Painel Web",
     });
 
+    res.json({ success: true, campaign: state });
+  } catch (err) {
+    res.status(400).json({ success: false, error: err.message });
+  }
+});
+
+// POST /broadcast/resume-pending — retomada manual explícita de uma fila interrompida
+app.post("/broadcast/resume-pending", async (req, res) => {
+  try {
+    if (campaignState.isRunning) {
+      return res.status(400).json({ success: false, error: "Já existe um disparo em andamento." });
+    }
+    const q = loadPendingCampaignQueue();
+    if (!q) {
+      return res.status(404).json({ success: false, error: "Nenhuma fila pendente encontrada." });
+    }
+    const state = await startHumanBroadcast({
+      targetGroupIds: q.orderedIds,
+      source: q.source || "Retomada Manual",
+      resume: { ...q, isPaused: false, safetyReason: null },
+    });
     res.json({ success: true, campaign: state });
   } catch (err) {
     res.status(400).json({ success: false, error: err.message });
@@ -1459,6 +1807,8 @@ app.post("/broadcast/stop", (req, res) => {
 
 // POST /reset
 app.post("/reset", async (req, res) => {
+  accountAlert = null;
+  reconnectAttemptCount = 0;
   await initWhatsApp(true).catch(() => {});
   res.json({ success: true, message: "Sessão reiniciada." });
 });
@@ -1484,697 +1834,993 @@ app.get(["/", "/qr"], async (req, res) => {
 <html lang="pt-BR">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="format-detection" content="telephone=no" />
-  <title>WhatsApp Cledson — Disparador Multi-Anúncios Anti-Ban</title>
+  <title>iSend — Console de Disparos</title>
   <style>
     :root {
-      --bg: #0b141a;
-      --card: #111b21;
-      --card-2: #182229;
-      --border: #222e35;
-      --text: #e9edef;
-      --muted: #8696a0;
-      --green: #25d366;
-      --green-dark: #1da851;
-      --danger: #ef4444;
-      --warn: #f59e0b;
+      --bg: #000000;
+      --surface: #111113;
+      --surface-elevated: #18181b;
+      --surface-hover: #1f1f23;
+      --glass: rgba(18, 18, 20, 0.72);
+      --border: rgba(255, 255, 255, 0.08);
+      --border-strong: rgba(255, 255, 255, 0.14);
+      --text: #f5f5f7;
+      --text-secondary: #a1a1a6;
+      --text-tertiary: #6e6e73;
+      --accent: #f5f5f7;
+      --accent-ink: #000000;
+      --blue: #0a84ff;
+      --green: #30d158;
+      --amber: #ff9f0a;
+      --red: #ff453a;
+      --radius-lg: 20px;
+      --radius-md: 14px;
+      --radius-sm: 10px;
+      --radius-pill: 999px;
+      --shadow-card: 0 24px 48px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.05);
     }
+
     * {
       box-sizing: border-box;
       margin: 0;
       padding: 0;
       -webkit-tap-highlight-color: transparent;
     }
+
     html {
       -webkit-text-size-adjust: 100%;
       text-size-adjust: 100%;
+      color-scheme: dark;
     }
+
     body {
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-      background: var(--bg);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Helvetica Neue", Helvetica, Arial, sans-serif;
+      background-color: var(--bg);
+      background-image: radial-gradient(ellipse 80% 50% at 50% -15%, rgba(255, 255, 255, 0.065), transparent 65%);
+      background-attachment: fixed;
       color: var(--text);
       min-height: 100vh;
-      padding: 20px;
+      line-height: 1.47;
+      letter-spacing: -0.008em;
       -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+      padding: 20px 24px 48px;
     }
-    .container { max-width: 1200px; margin: 0 auto; width: 100%; }
+
+    .container {
+      max-width: 1240px;
+      margin: 0 auto;
+      width: 100%;
+    }
+
+    /* Translucent Apple Top Bar */
     header {
+      position: sticky;
+      top: 16px;
+      z-index: 40;
       display: flex;
       flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
       gap: 16px;
-      background: var(--card);
+      background: var(--glass);
+      backdrop-filter: blur(24px) saturate(180%);
+      -webkit-backdrop-filter: blur(24px) saturate(180%);
       border: 1px solid var(--border);
-      padding: 16px 22px;
-      border-radius: 16px;
-      margin-bottom: 20px;
-      width: 100%;
+      box-shadow: 0 12px 36px rgba(0, 0, 0, 0.4), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+      padding: 14px 20px;
+      border-radius: var(--radius-lg);
+      margin-bottom: 24px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 14px;
       min-width: 0;
     }
-    .brand { display: flex; align-items: center; gap: 14px; min-width: 0; }
-    .brand-icon {
-      width: 44px; height: 44px; border-radius: 12px;
-      background: rgba(37, 211, 102, 0.15); color: var(--green);
-      display: flex; align-items: center; justify-content: center;
-      font-size: 22px; font-weight: bold; flex-shrink: 0;
-    }
-    .brand h1 { font-size: 19px; font-weight: 700; color: #fff; }
-    .brand p { font-size: 13px; color: var(--muted); margin-top: 2px; }
-    .status-pill {
-      display: inline-flex; align-items: center; gap: 8px;
-      padding: 8px 16px; border-radius: 999px; font-size: 13px; font-weight: 600;
-    }
-    .status-pill.connected { background: rgba(37, 211, 102, 0.16); color: var(--green); border: 1px solid rgba(37, 211, 102, 0.3); }
-    .status-pill.wait { background: rgba(245, 158, 11, 0.16); color: var(--warn); border: 1px solid rgba(245, 158, 11, 0.3); }
 
+    .brand-mark {
+      width: 40px;
+      height: 40px;
+      border-radius: 12px;
+      background: linear-gradient(180deg, rgba(255, 255, 255, 0.12), rgba(255, 255, 255, 0.04));
+      border: 1px solid var(--border-strong);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--text);
+      flex-shrink: 0;
+    }
+
+    .brand h1 {
+      font-size: 17px;
+      font-weight: 600;
+      letter-spacing: -0.022em;
+      color: var(--text);
+      line-height: 1.2;
+    }
+
+    .brand p {
+      font-size: 12.5px;
+      color: var(--text-secondary);
+      margin-top: 2px;
+      letter-spacing: -0.005em;
+    }
+
+    .header-right {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    /* Apple Segmented Control */
+    .segmented-nav {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      background: rgba(255, 255, 255, 0.05);
+      border: 1px solid var(--border);
+      padding: 3px;
+      border-radius: 12px;
+    }
+
+    .nav-tab {
+      background: transparent;
+      color: var(--text-secondary);
+      border: none;
+      padding: 7px 14px;
+      border-radius: 9px;
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 500;
+      letter-spacing: -0.01em;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: background 180ms ease, color 180ms ease, transform 100ms ease-out;
+    }
+
+    .nav-tab:hover {
+      color: var(--text);
+    }
+
+    .nav-tab:active {
+      transform: scale(0.97);
+    }
+
+    .nav-tab.active {
+      background: rgba(255, 255, 255, 0.12);
+      color: var(--text);
+      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    }
+
+    .nav-count {
+      font-size: 11px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      padding: 1px 7px;
+      border-radius: var(--radius-pill);
+      background: rgba(255, 255, 255, 0.1);
+      color: var(--text);
+    }
+
+    .header-status-box {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 7px 14px;
+      border-radius: var(--radius-pill);
+      font-size: 12.5px;
+      font-weight: 500;
+      font-variant-numeric: tabular-nums;
+      border: 1px solid var(--border);
+      background: rgba(255, 255, 255, 0.04);
+      color: var(--text-secondary);
+    }
+
+    .status-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--amber);
+      flex-shrink: 0;
+    }
+
+    .status-pill.connected {
+      color: var(--text);
+      border-color: rgba(48, 209, 88, 0.28);
+      background: rgba(48, 209, 88, 0.08);
+    }
+
+    .status-pill.connected .status-dot {
+      background: var(--green);
+      box-shadow: 0 0 10px rgba(48, 209, 88, 0.7);
+    }
+
+    /* Buttons */
+    .btn {
+      appearance: none;
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 500;
+      letter-spacing: -0.01em;
+      color: var(--text);
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid var(--border);
+      padding: 8px 14px;
+      border-radius: var(--radius-sm);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      transition: background 160ms ease, border-color 160ms ease, transform 100ms ease-out, opacity 160ms ease;
+    }
+
+    .btn:hover:not(:disabled) {
+      background: rgba(255, 255, 255, 0.11);
+      border-color: var(--border-strong);
+    }
+
+    .btn:active:not(:disabled) {
+      transform: scale(0.97);
+    }
+
+    .btn:disabled {
+      opacity: 0.42;
+      cursor: not-allowed;
+    }
+
+    .btn-primary {
+      appearance: none;
+      width: 100%;
+      font-family: inherit;
+      font-size: 14.5px;
+      font-weight: 600;
+      letter-spacing: -0.014em;
+      color: var(--accent-ink);
+      background: var(--accent);
+      border: none;
+      padding: 13px 20px;
+      border-radius: var(--radius-md);
+      cursor: pointer;
+      box-shadow: 0 8px 24px rgba(255, 255, 255, 0.12);
+      transition: opacity 160ms ease, transform 100ms ease-out, box-shadow 160ms ease;
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      opacity: 0.92;
+      box-shadow: 0 10px 28px rgba(255, 255, 255, 0.18);
+    }
+
+    .btn-primary:active:not(:disabled) {
+      transform: scale(0.985);
+    }
+
+    .btn-primary:disabled {
+      opacity: 0.35;
+      cursor: not-allowed;
+      box-shadow: none;
+    }
+
+    .btn-solid-light {
+      background: var(--text);
+      color: #000000;
+      border-color: transparent;
+      font-weight: 600;
+    }
+
+    .btn-solid-light:hover:not(:disabled) {
+      background: #ffffff;
+    }
+
+    .btn-amber {
+      background: rgba(255, 159, 10, 0.16);
+      color: #ffd479;
+      border-color: rgba(255, 159, 10, 0.35);
+      font-weight: 600;
+    }
+
+    .btn-amber:hover:not(:disabled) {
+      background: rgba(255, 159, 10, 0.24);
+    }
+
+    .btn-danger {
+      background: rgba(255, 69, 58, 0.14);
+      color: #ff8a82;
+      border-color: rgba(255, 69, 58, 0.3);
+      font-weight: 600;
+    }
+
+    .btn-danger:hover:not(:disabled) {
+      background: rgba(255, 69, 58, 0.22);
+    }
+
+    .btn-green {
+      background: rgba(48, 209, 88, 0.16);
+      color: #7ee89a;
+      border-color: rgba(48, 209, 88, 0.34);
+      font-weight: 600;
+    }
+
+    /* Alert Banners */
+    .alert-banner {
+      display: none;
+      background: rgba(255, 69, 58, 0.1);
+      border: 1px solid rgba(255, 69, 58, 0.3);
+      color: #ffb4ae;
+      border-radius: var(--radius-md);
+      padding: 12px 16px;
+      margin-bottom: 18px;
+      font-size: 13px;
+      line-height: 1.45;
+    }
+
+    .alert-banner.warn {
+      background: rgba(255, 159, 10, 0.1);
+      border-color: rgba(255, 159, 10, 0.28);
+      color: #ffd88a;
+    }
+
+    .alert-banner.info {
+      background: rgba(10, 132, 255, 0.1);
+      border-color: rgba(10, 132, 255, 0.28);
+      color: #a6d1ff;
+    }
+
+    /* QR Screen */
     .qr-screen {
-      max-width: 460px; margin: 40px auto; background: var(--card);
-      border: 1px solid var(--border); border-radius: 20px; padding: 32px 24px; text-align: center;
+      max-width: 420px;
+      margin: 56px auto;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 24px;
+      padding: 36px 28px;
+      text-align: center;
+      box-shadow: var(--shadow-card);
     }
+
+    .qr-screen h2 {
+      font-size: 20px;
+      font-weight: 600;
+      letter-spacing: -0.025em;
+      margin-bottom: 6px;
+    }
+
+    .qr-screen p {
+      font-size: 13.5px;
+      color: var(--text-secondary);
+      margin-bottom: 22px;
+    }
+
     .qr-wrapper {
-      background: #fff; padding: 16px; border-radius: 16px;
-      display: inline-flex; align-items: center; justify-content: center;
-      min-width: 270px; min-height: 270px; margin: 20px 0;
+      background: #ffffff;
+      padding: 18px;
+      border-radius: 18px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 264px;
+      min-height: 264px;
+      margin-bottom: 22px;
+      box-shadow: 0 16px 32px rgba(0, 0, 0, 0.4);
     }
-    .qr-wrapper img { width: 250px; height: 250px; display: block; }
+
+    .qr-wrapper img {
+      width: 236px;
+      height: 236px;
+      display: block;
+    }
+
     .spinner {
-      width: 42px; height: 42px; border: 4px solid #e5e7eb;
-      border-top-color: var(--green); border-radius: 50%;
-      animation: spin 0.9s linear infinite;
+      width: 32px;
+      height: 32px;
+      border: 2.5px solid rgba(0, 0, 0, 0.12);
+      border-top-color: #111113;
+      border-radius: 50%;
+      animation: spin 0.85s linear infinite;
     }
+
     @keyframes spin { to { transform: rotate(360deg); } }
 
+    /* Main Grid */
     .grid {
       display: grid;
-      grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+      grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.9fr);
       gap: 20px;
       width: 100%;
-      max-width: 100%;
     }
+
     @media (max-width: 980px) {
       .grid {
         grid-template-columns: minmax(0, 1fr);
-        gap: 16px;
       }
     }
 
+    /* Panels */
     .panel {
-      background: var(--card);
+      background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 16px;
-      padding: 22px;
+      border-radius: var(--radius-lg);
+      padding: 24px;
       min-width: 0;
-      max-width: 100%;
-      width: 100%;
+      box-shadow: var(--shadow-card);
     }
+
     .panel-title {
-      font-size: 16px; font-weight: 700; margin-bottom: 6px;
-      display: flex; align-items: center; justify-content: space-between;
-      flex-wrap: wrap; gap: 8px; min-width: 0;
+      font-size: 16px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      color: var(--text);
+      margin-bottom: 6px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
     }
-    .panel-sub { font-size: 13px; color: var(--muted); margin-bottom: 18px; line-height: 1.45; }
 
-    /* Badges e Tabs */
-    .radar-badge, .nav-badge {
-      background: var(--green); color: #0b141a; font-size: 11px; font-weight: 800;
-      padding: 2px 7px; border-radius: 999px; margin-left: 4px;
+    .panel-sub {
+      font-size: 13px;
+      color: var(--text-secondary);
+      margin-bottom: 18px;
+      line-height: 1.48;
     }
-    .nav-tab {
-      background: transparent; color: var(--muted); border: none; padding: 8px 14px;
-      border-radius: 9px; font-size: 13.5px; font-weight: 700; cursor: pointer; transition: 0.15s;
+
+    .link-action {
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--blue);
+      text-decoration: none;
+      cursor: pointer;
     }
-    .nav-tab:hover { color: #fff; }
-    .nav-tab.active { background: #222e35; color: #fff; }
+
+    .link-action:hover {
+      text-decoration: underline;
+    }
+
+    /* Ad Tabs */
     .tabs-bar {
-      display: flex; gap: 8px; margin-bottom: 16px; flex-wrap: wrap; align-items: center;
-      min-width: 0; max-width: 100%; width: 100%;
+      display: flex;
+      gap: 6px;
+      margin-bottom: 14px;
+      flex-wrap: wrap;
+      align-items: center;
     }
+
     .tab-btn {
-      background: var(--card-2); color: var(--text); border: 1px solid var(--border);
-      padding: 9px 14px; border-radius: 10px; font-size: 13px; font-weight: 600;
-      cursor: pointer; transition: 0.15s; display: inline-flex; align-items: center; gap: 6px;
-      max-width: 100%; overflow: hidden; text-overflow: ellipsis;
+      font-family: inherit;
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--text-secondary);
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid var(--border);
+      padding: 6px 12px;
+      border-radius: var(--radius-pill);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      transition: all 150ms ease;
     }
-    .tab-btn:hover { background: #222e35; }
+
+    .tab-btn:hover {
+      color: var(--text);
+      background: rgba(255, 255, 255, 0.08);
+    }
+
     .tab-btn.active {
-      background: rgba(37, 211, 102, 0.15); color: var(--green); border-color: rgba(37, 211, 102, 0.4);
+      background: var(--text);
+      color: #000000;
+      border-color: transparent;
+      font-weight: 600;
     }
+
     .tab-dot {
-      width: 8px; height: 8px; border-radius: 50%; background: #64748b; flex-shrink: 0;
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--text-tertiary);
     }
-    .tab-btn.active .tab-dot { background: var(--green); }
-    .tab-btn.has-content .tab-dot { background: #38bdf8; }
-    .tab-btn.active.has-content .tab-dot { background: var(--green); }
 
+    .tab-btn.has-content .tab-dot {
+      background: var(--green);
+    }
+
+    .tab-btn.active .tab-dot {
+      background: #000000;
+    }
+
+    /* Cards & Inputs */
     .ad-card {
-      background: var(--card-2); border: 1px solid var(--border); border-radius: 14px; padding: 18px; margin-bottom: 16px;
-      min-width: 0; max-width: 100%; width: 100%;
+      background: var(--surface-elevated);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 18px;
+      margin-bottom: 16px;
     }
-    .ad-card-header {
-      display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; gap: 10px; flex-wrap: wrap;
-    }
-    .ad-name-input {
-      background: var(--card); border: 1px solid #2a3942; color: #fff;
-      padding: 6px 12px; border-radius: 8px; font-size: 14px; font-weight: 600; width: 60%; min-width: 0;
-    }
-    .ad-toggle-label {
-      font-size: 13px; display: inline-flex; align-items: center; gap: 6px; cursor: pointer; color: #d1d7db;
-    }
-    .ad-toggle-label input { width: 16px; height: 16px; accent-color: var(--green); }
 
-    .upload-zone {
-      border: 2px dashed #2a3942; background: var(--card);
-      border-radius: 12px; padding: 16px; text-align: center; cursor: pointer;
-      transition: 0.2s; margin-bottom: 14px;
-      min-width: 0; max-width: 100%; width: 100%; overflow: hidden;
+    .ad-card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 14px;
+      flex-wrap: wrap;
     }
-    .upload-zone:hover { border-color: var(--green); background: rgba(37, 211, 102, 0.04); }
-    .upload-zone input[type="file"] { display: none; }
-    .preview-container {
-      width: 100%; max-width: 100%; overflow: hidden; text-align: center;
+
+    input[type="text"],
+    input[type="number"],
+    select,
+    textarea {
+      width: 100%;
+      font-family: inherit;
+      font-size: 13.5px;
+      color: var(--text);
+      background: rgba(0, 0, 0, 0.38);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 10px 12px;
+      outline: none;
+      transition: border-color 150ms ease, background 150ms ease;
     }
-    .preview-container img {
-      max-height: 200px; max-width: 100%; width: auto; height: auto; object-fit: contain; border-radius: 8px; display: block; margin: 0 auto;
+
+    input[type="text"]:focus,
+    input[type="number"]:focus,
+    select:focus,
+    textarea:focus {
+      border-color: rgba(255, 255, 255, 0.32);
+      background: rgba(0, 0, 0, 0.55);
     }
-    .remove-img-btn {
-      margin-top: 8px; background: rgba(239, 68, 68, 0.15); color: #f87171;
-      border: 1px solid rgba(239, 68, 68, 0.3); padding: 5px 10px; border-radius: 6px;
-      font-size: 12px; cursor: pointer;
+
+    .ad-name-input {
+      flex: 1;
+      min-width: 180px;
+      font-weight: 600;
     }
 
     textarea {
-      width: 100%; max-width: 100%; min-height: 170px; background: var(--card); border: 1px solid #2a3942;
-      border-radius: 10px; padding: 12px; color: #fff; font-family: inherit; font-size: 13.5px;
-      line-height: 1.45; resize: vertical; margin-bottom: 12px;
-    }
-    textarea:focus, input:focus, select:focus { outline: none; border-color: var(--green); }
-
-    .mode-select-box {
-      background: var(--card-2); border: 1px solid var(--border); border-radius: 12px;
-      padding: 14px; margin-bottom: 16px; display: flex; flex-direction: column; gap: 8px;
-      min-width: 0; max-width: 100%; width: 100%;
-    }
-    .mode-select-box select {
-      background: var(--card); border: 1px solid #2a3942; color: #fff;
-      padding: 9px 12px; border-radius: 8px; font-size: 13.5px;
-      width: 100%; max-width: 100%; min-width: 0; text-overflow: ellipsis;
+      min-height: 120px;
+      resize: vertical;
+      line-height: 1.5;
     }
 
-    .settings-row {
-      display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px;
-      background: var(--card-2); padding: 14px; border-radius: 12px; margin-bottom: 16px; border: 1px solid var(--border);
-      min-width: 0; max-width: 100%; width: 100%;
-    }
-    .settings-row > div { min-width: 0; }
-    .settings-row input[type="number"] {
-      width: 100%; background: var(--card); border: 1px solid #2a3942; color: #fff;
-      padding: 8px 10px; border-radius: 8px; font-size: 14px; margin-top: 4px;
-    }
-    .checkbox-row {
-      display: flex; gap: 16px; flex-wrap: wrap; margin-bottom: 16px; font-size: 13px; color: #d1d7db;
-      min-width: 0; max-width: 100%; width: 100%;
-    }
-    .checkbox-row label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
-
-    .btn {
-      background: #202c33; color: var(--text); border: 1px solid #2a3942;
-      padding: 9px 15px; border-radius: 10px; font-size: 13px; font-weight: 600; cursor: pointer; transition: 0.15s;
-    }
-    .btn:hover { background: #2a3942; }
-    .btn-primary {
-      width: 100%; background: var(--green); color: #0b141a; border: none;
-      padding: 14px 20px; font-size: 15px; font-weight: 700; border-radius: 12px; cursor: pointer; transition: 0.2s;
-    }
-    .btn-primary:hover { background: var(--green-dark); }
-    .btn-primary:disabled { opacity: 0.5; cursor: not-allowed; }
-    .btn-stop {
-      width: 100%; background: var(--danger); color: #fff; border: none;
-      padding: 13px 20px; font-size: 15px; font-weight: 700; border-radius: 12px; cursor: pointer; margin-top: 10px;
-    }
-
-    /* Coluna Direita (Grupos) */
-    .group-subtabs-bar {
-      display: flex;
-      gap: 6px;
-      margin-bottom: 12px;
-      background: var(--card-2);
-      padding: 4px;
-      border-radius: 10px;
-      border: 1px solid var(--border);
-      width: 100%;
-      max-width: 100%;
-      min-width: 0;
-    }
-    .group-subtabs-bar .nav-tab {
-      flex: 1;
-      min-width: 0;
-      text-align: center;
-      justify-content: center;
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
-    .group-toolbar { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; width: 100%; min-width: 0; }
-    .toolbar-btn-group { display: flex; gap: 8px; flex-wrap: wrap; min-width: 0; }
-    .group-search {
-      flex: 1; min-width: 0; background: var(--card-2); border: 1px solid #2a3942;
-      color: #fff; padding: 9px 12px; border-radius: 10px; font-size: 13.5px;
-    }
-    .groups-list {
-      max-height: 380px; overflow-y: auto; overflow-x: hidden; -webkit-overflow-scrolling: touch;
-      border: 1px solid var(--border); border-radius: 12px; background: var(--card-2);
-      width: 100%; max-width: 100%; min-width: 0;
-    }
-    .group-item {
-      display: flex; align-items: center; justify-content: space-between; gap: 10px;
-      padding: 10px 14px; border-bottom: 1px solid var(--border); cursor: pointer; transition: 0.15s;
-      width: 100%; max-width: 100%; min-width: 0;
-    }
-    .group-item:last-child { border-bottom: none; }
-    .group-item:hover { background: rgba(255,255,255,0.03); }
-    .group-item.selected { background: rgba(37, 211, 102, 0.08); }
-    .group-left { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1 1 0%; overflow: hidden; }
-    .group-left input[type="checkbox"] { width: 17px; height: 17px; accent-color: var(--green); cursor: pointer; flex-shrink: 0; }
-    .group-name {
-      font-size: 13.5px; font-weight: 600; color: #fff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 1 1 0%;
-    }
-    .group-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
-    .group-meta { font-size: 12px; color: var(--muted); white-space: nowrap; }
-    .btn-hide-group {
-      background: rgba(239, 68, 68, 0.12); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.25);
-      font-size: 11.5px; font-weight: 600; padding: 4px 8px; border-radius: 6px; cursor: pointer; transition: 0.15s;
-      display: inline-flex; align-items: center; gap: 4px; white-space: nowrap;
-    }
-    .btn-hide-group:hover { background: #ef4444; color: #fff; border-color: #ef4444; }
-    .btn-unhide-group {
-      background: rgba(56, 189, 248, 0.12); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.25);
-      font-size: 11.5px; font-weight: 600; padding: 4px 8px; border-radius: 6px; cursor: pointer; transition: 0.15s;
-      display: inline-flex; align-items: center; gap: 4px; white-space: nowrap;
-    }
-    .btn-unhide-group:hover { background: #38bdf8; color: #0b141a; border-color: #38bdf8; }
-
-    /* Modal de Edição de Anúncio */
-    .modal-overlay {
-      position: fixed; top: 0; left: 0; right: 0; bottom: 0;
-      background: rgba(0, 0, 0, 0.75); z-index: 9999;
-      display: flex; align-items: center; justify-content: center;
-      padding: 16px; backdrop-filter: blur(4px);
-    }
-    .modal-card {
-      background: var(--card); border: 1px solid var(--border);
-      border-radius: 18px; width: 100%; max-width: 580px;
-      max-height: 90vh; overflow-y: auto; padding: 24px;
-      box-shadow: 0 20px 40px rgba(0,0,0,0.6);
-    }
-    .modal-header {
-      display: flex; align-items: center; justify-content: space-between; margin-bottom: 18px;
-    }
-    .modal-title { font-size: 17px; font-weight: 700; color: #fff; }
-    .close-modal-btn {
-      background: transparent; border: none; color: var(--muted);
-      font-size: 20px; cursor: pointer; padding: 4px 8px; border-radius: 6px;
-    }
-    .close-modal-btn:hover { color: #fff; background: var(--card-2); }
-
-    /* Estilos do Banco de Anúncios / Galeria */
-    .gallery-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr));
-      gap: 16px;
-      margin-top: 16px;
-      width: 100%;
-      min-width: 0;
-    }
-    .gallery-card {
-      background: var(--card-2);
-      border: 2px solid var(--border);
-      border-radius: 14px;
-      padding: 16px;
-      display: flex;
-      flex-direction: column;
-      justify-content: space-between;
-      transition: 0.2s;
-      position: relative;
-      min-width: 0;
-      max-width: 100%;
-    }
-    .gallery-card:hover { border-color: rgba(37, 211, 102, 0.4); }
-    .gallery-card.selected-for-campaign {
-      border-color: var(--green);
-      background: rgba(37, 211, 102, 0.05);
-    }
-    .gallery-thumb {
-      width: 100%;
-      height: 160px;
-      object-fit: cover;
-      border-radius: 10px;
-      background: var(--card);
-      margin-bottom: 12px;
+    .field-label {
       display: block;
-    }
-    .gallery-thumb-placeholder {
-      width: 100%;
-      height: 140px;
-      border-radius: 10px;
-      background: var(--card);
-      border: 1px dashed var(--border);
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      justify-content: center;
-      color: var(--muted);
-      font-size: 13px;
-      margin-bottom: 12px;
-    }
-    .gallery-card-title {
-      font-size: 15px;
-      font-weight: 700;
-      color: #fff;
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--text-secondary);
       margin-bottom: 6px;
-      word-break: break-word;
+      letter-spacing: 0.01em;
     }
-    .gallery-card-caption {
-      font-size: 12.5px;
-      color: var(--muted);
-      line-height: 1.45;
-      max-height: 80px;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      margin-bottom: 12px;
-      white-space: pre-wrap;
-      word-break: break-word;
-    }
-    .gallery-actions {
-      display: flex;
-      gap: 8px;
-      align-items: center;
-      margin-top: auto;
-      flex-wrap: wrap;
-    }
+
+    .ad-toggle-label,
+    .checkbox-row label,
     .select-tag {
       display: inline-flex;
       align-items: center;
-      gap: 6px;
-      font-size: 12.5px;
-      font-weight: 700;
+      gap: 8px;
+      font-size: 13px;
+      color: var(--text-secondary);
       cursor: pointer;
-      color: #d1d7db;
-    }
-    .select-tag input {
-      width: 18px;
-      height: 18px;
-      accent-color: var(--green);
+      user-select: none;
     }
 
+    input[type="checkbox"] {
+      width: 16px;
+      height: 16px;
+      accent-color: var(--blue);
+      cursor: pointer;
+    }
+
+    /* Upload Zone */
+    .upload-zone {
+      border: 1px dashed var(--border-strong);
+      border-radius: var(--radius-md);
+      background: rgba(255, 255, 255, 0.02);
+      padding: 20px 16px;
+      text-align: center;
+      cursor: pointer;
+      margin-bottom: 14px;
+      transition: border-color 160ms ease, background 160ms ease;
+    }
+
+    .upload-zone:hover {
+      border-color: rgba(255, 255, 255, 0.28);
+      background: rgba(255, 255, 255, 0.04);
+    }
+
+    .upload-zone input[type="file"] {
+      display: none;
+    }
+
+    .preview-container img {
+      max-width: 100%;
+      max-height: 200px;
+      border-radius: var(--radius-sm);
+      object-fit: contain;
+      display: block;
+      margin: 0 auto 10px;
+    }
+
+    /* Mode & Safety Boxes */
+    .section-card {
+      background: var(--surface-elevated);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 16px;
+      margin-bottom: 14px;
+    }
+
+    .safety-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+
+    .safety-header strong {
+      font-size: 13.5px;
+      font-weight: 600;
+      letter-spacing: -0.012em;
+    }
+
+    .safety-meters {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .safety-pill {
+      font-size: 11.5px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      padding: 4px 10px;
+      border-radius: var(--radius-pill);
+      background: rgba(255, 255, 255, 0.05);
+      color: var(--text-secondary);
+      border: 1px solid var(--border);
+    }
+
+    .safety-pill.warn {
+      background: rgba(255, 159, 10, 0.14);
+      color: #ffd479;
+      border-color: rgba(255, 159, 10, 0.3);
+    }
+
+    .safety-pill.danger {
+      background: rgba(255, 69, 58, 0.14);
+      color: #ff9a93;
+      border-color: rgba(255, 69, 58, 0.3);
+    }
+
+    .settings-row {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+    }
+
+    .settings-row + .settings-row {
+      margin-top: 10px;
+    }
+
+    .checkbox-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 16px;
+      margin: 14px 0 18px;
+    }
+
+    /* Groups List */
+    .group-subtabs-bar {
+      display: inline-flex;
+      gap: 2px;
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid var(--border);
+      padding: 3px;
+      border-radius: 11px;
+      margin-bottom: 12px;
+    }
+
+    .group-toolbar {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 12px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+
+    .group-search {
+      flex: 1;
+      min-width: 180px;
+    }
+
+    .toolbar-btn-group {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .groups-list {
+      max-height: 360px;
+      overflow-y: auto;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      background: rgba(0, 0, 0, 0.28);
+      margin-bottom: 16px;
+    }
+
+    .group-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 11px 14px;
+      border-bottom: 1px solid var(--border);
+      cursor: pointer;
+      transition: background 140ms ease;
+    }
+
+    .group-item:last-child {
+      border-bottom: none;
+    }
+
+    .group-item:hover {
+      background: rgba(255, 255, 255, 0.04);
+    }
+
+    .group-item.selected {
+      background: rgba(10, 132, 255, 0.1);
+    }
+
+    .group-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+      flex: 1;
+    }
+
+    .group-name {
+      font-size: 13.5px;
+      font-weight: 500;
+      color: var(--text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .group-right {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-shrink: 0;
+    }
+
+    .group-meta {
+      font-size: 12px;
+      color: var(--text-secondary);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .btn-ghost-sm {
+      font-family: inherit;
+      font-size: 11.5px;
+      font-weight: 500;
+      padding: 4px 10px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: transparent;
+      color: var(--text-secondary);
+      cursor: pointer;
+      transition: all 140ms ease;
+    }
+
+    .btn-ghost-sm:hover {
+      color: var(--text);
+      background: rgba(255, 255, 255, 0.08);
+      border-color: var(--border-strong);
+    }
+
+    /* Progress & Logs */
     .progress-card {
-      margin-top: 18px; background: var(--card-2); border: 1px solid var(--border);
-      border-radius: 12px; padding: 16px;
-      min-width: 0; max-width: 100%; width: 100%;
+      background: var(--surface-elevated);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 16px;
     }
+
     .progress-bar-bg {
-      width: 100%; height: 10px; background: #0b141a; border-radius: 999px; overflow: hidden; margin: 10px 0;
+      height: 6px;
+      background: rgba(255, 255, 255, 0.08);
+      border-radius: var(--radius-pill);
+      overflow: hidden;
+      margin: 12px 0;
     }
-    .progress-bar-fill { height: 100%; background: var(--green); width: 0%; transition: width 0.4s ease; }
+
+    .progress-bar-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--green);
+      border-radius: var(--radius-pill);
+      transition: width 260ms ease;
+    }
+
     .logs-box {
-      max-height: 200px; overflow-y: auto; overflow-x: hidden; background: #0b141a; border: 1px solid var(--border);
-      border-radius: 10px; padding: 10px; font-family: monospace; font-size: 12px; margin-top: 12px;
-      word-break: break-word; overflow-wrap: anywhere;
-    }
-    .log-entry { padding: 4px 0; border-bottom: 1px solid rgba(255,255,255,0.05); }
-    .log-entry.SUCCESS { color: #4ade80; }
-    .log-entry.ERROR { color: #f87171; }
-    .log-entry.WARN { color: #fbbf24; }
-    .log-entry.INFO, .log-entry.DONE { color: #93c5fd; }
-
-    /* ─── Responsividade Mobile Limpa e Destravada (iPhone / Android) ─── */
-    .header-right-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-    .header-status-box { display: flex; align-items: center; gap: 10px; }
-    .main-nav { display: flex; background: var(--card-2); border: 1px solid var(--border); border-radius: 12px; padding: 4px; }
-
-    @media (max-width: 768px) {
-      /* Evita que o Safari no iPhone dê zoom automático ao tocar num campo de texto */
-      input[type="text"],
-      input[type="number"],
-      input[type="search"],
-      textarea,
-      select {
-        font-size: 16px !important;
-      }
-
-      body {
-        padding: 10px;
-        font-size: 13px;
-      }
-
-      header {
-        flex-direction: column;
-        align-items: stretch;
-        gap: 10px;
-        padding: 12px 14px;
-        margin-bottom: 14px;
-        border-radius: 14px;
-      }
-      .brand {
-        gap: 10px;
-      }
-      .brand-icon {
-        width: 38px;
-        height: 38px;
-        font-size: 18px;
-        border-radius: 10px;
-      }
-      .brand h1 {
-        font-size: 14.5px;
-        line-height: 1.25;
-      }
-      .brand p {
-        font-size: 11.5px;
-      }
-      .header-right-actions {
-        width: 100%;
-        flex-direction: column;
-        align-items: stretch;
-        gap: 8px;
-      }
-      .main-nav {
-        width: 100%;
-        gap: 4px;
-      }
-      .main-nav .nav-tab {
-        flex: 1;
-        min-width: 0;
-        text-align: center;
-        justify-content: center;
-        padding: 9px 6px;
-        font-size: 12px;
-        display: flex;
-        align-items: center;
-        white-space: nowrap;
-      }
-      .header-status-box {
-        width: 100%;
-        justify-content: space-between;
-        gap: 8px;
-      }
-      .status-pill {
-        padding: 8px 10px;
-        font-size: 11.5px;
-        flex: 1;
-        min-width: 0;
-        justify-content: center;
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
-      }
-      .header-status-box .btn {
-        padding: 8px 12px;
-        font-size: 11.5px;
-        white-space: nowrap;
-        flex-shrink: 0;
-      }
-
-      .panel {
-        padding: 14px 12px;
-        border-radius: 14px;
-      }
-      .panel-title {
-        flex-direction: column;
-        align-items: stretch;
-        gap: 8px;
-        font-size: 14.5px;
-      }
-      .panel-title .btn, .panel-title a {
-        text-align: center;
-      }
-      .panel-sub {
-        font-size: 12px;
-        margin-bottom: 12px;
-      }
-
-      .tabs-bar {
-        gap: 6px;
-        flex-wrap: wrap;
-        margin-bottom: 12px;
-      }
-      .tab-btn {
-        padding: 8px 11px;
-        font-size: 12px;
-      }
-      .tabs-bar > button.btn {
-        font-size: 12px;
-        padding: 8px 11px;
-      }
-
-      .ad-card {
-        padding: 12px;
-        border-radius: 12px;
-        margin-bottom: 12px;
-      }
-      .ad-card-header {
-        flex-direction: column;
-        align-items: stretch;
-        gap: 10px;
-        margin-bottom: 12px;
-      }
-      .ad-name-input {
-        width: 100%;
-        padding: 9px 12px;
-      }
-      textarea {
-        min-height: 130px;
-        padding: 10px 12px;
-      }
-
-      .mode-select-box {
-        padding: 12px;
-      }
-      .mode-select-box select {
-        padding: 9px 10px;
-      }
-      .settings-row {
-        grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-        gap: 10px;
-        padding: 12px;
-      }
-      .checkbox-row {
-        flex-direction: column;
-        gap: 8px;
-        font-size: 12.5px;
-      }
-
-      .group-subtabs-bar .nav-tab {
-        padding: 8px 4px;
-        font-size: 11.5px;
-      }
-      .group-toolbar {
-        flex-direction: column;
-        align-items: stretch;
-        gap: 8px;
-      }
-      .group-search {
-        width: 100%;
-        padding: 9px 12px;
-      }
-      .toolbar-btn-group {
-        width: 100%;
-        gap: 8px;
-      }
-      .toolbar-btn-group .btn {
-        flex: 1;
-        min-width: 0;
-        text-align: center;
-        padding: 9px 6px;
-        font-size: 12px;
-      }
-      .groups-list {
-        max-height: 340px;
-      }
-      .group-item {
-        padding: 9px 8px;
-        gap: 8px;
-      }
-      .group-left {
-        gap: 8px;
-      }
-      .group-left input[type="checkbox"] {
-        width: 19px;
-        height: 19px;
-      }
-      .group-name {
-        font-size: 13px;
-      }
-      .group-right {
-        gap: 6px;
-      }
-      .group-meta {
-        font-size: 11px;
-      }
-      .btn-hide-group, .btn-unhide-group {
-        font-size: 11px;
-        padding: 5px 8px;
-      }
-
-      .gallery-grid {
-        grid-template-columns: minmax(0, 1fr);
-        gap: 12px;
-      }
-      .gallery-card {
-        padding: 14px 12px;
-      }
-
-      .modal-card {
-        padding: 18px 14px;
-        border-radius: 16px;
-      }
-      .modal-footer {
-        flex-direction: column !important;
-        align-items: stretch !important;
-        gap: 12px !important;
-      }
-      .modal-footer .modal-btn-row {
-        display: flex !important;
-        gap: 8px !important;
-        width: 100% !important;
-      }
-      .modal-footer .modal-btn-row .btn {
-        flex: 1 !important;
-        text-align: center !important;
-      }
-
-      .qr-screen {
-        margin: 20px auto;
-        padding: 20px 14px;
-      }
-      .qr-wrapper {
-        min-width: unset;
-        min-height: unset;
-        width: 100%;
-        max-width: 260px;
-        padding: 10px;
-      }
-      .qr-wrapper img {
-        width: 100%;
-        height: auto;
-      }
-
-      .progress-card {
-        padding: 12px;
-      }
-      .logs-box {
-        max-height: 140px;
-        font-size: 11px;
-      }
+      margin-top: 12px;
+      max-height: 170px;
+      overflow-y: auto;
+      background: rgba(0, 0, 0, 0.42);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 10px 12px;
+      font-family: "SF Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11.5px;
+      line-height: 1.55;
+      color: var(--text-secondary);
     }
 
-    @media (max-width: 390px) {
-      .group-meta {
-        display: none;
-      }
+    .log-entry {
+      padding: 3px 0;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+    }
+
+    .log-entry:last-child { border-bottom: none; }
+    .log-entry.WARN { color: #ffd479; }
+    .log-entry.ERROR { color: #ff9a93; }
+    .log-entry.DONE { color: #7ee89a; }
+
+    /* Gallery Grid */
+    .gallery-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+      gap: 16px;
+    }
+
+    .gallery-card {
+      background: var(--surface-elevated);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 12px;
+      transition: border-color 160ms ease;
+    }
+
+    .gallery-card.selected-for-campaign {
+      border-color: rgba(48, 209, 88, 0.42);
+    }
+
+    .gallery-thumb {
+      width: 100%;
+      height: 150px;
+      object-fit: cover;
+      border-radius: var(--radius-sm);
+      margin-bottom: 10px;
+    }
+
+    .gallery-thumb-placeholder {
+      width: 100%;
+      height: 110px;
+      border-radius: var(--radius-sm);
+      background: rgba(255, 255, 255, 0.03);
+      border: 1px dashed var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--text-tertiary);
+      font-size: 12.5px;
+      margin-bottom: 10px;
+    }
+
+    .gallery-card-title {
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--text);
+      margin-bottom: 4px;
+    }
+
+    .gallery-card-caption {
+      font-size: 12.5px;
+      color: var(--text-secondary);
+      display: -webkit-box;
+      -webkit-line-clamp: 3;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+      white-space: pre-wrap;
+    }
+
+    .gallery-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding-top: 10px;
+      border-top: 1px solid var(--border);
+    }
+
+    /* Modal */
+    .modal-overlay {
+      position: fixed;
+      inset: 0;
+      z-index: 100;
+      background: rgba(0, 0, 0, 0.72);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+
+    .modal-card {
+      width: 100%;
+      max-width: 560px;
+      max-height: 90vh;
+      overflow-y: auto;
+      background: #141416;
+      border: 1px solid var(--border-strong);
+      border-radius: 22px;
+      padding: 24px;
+      box-shadow: 0 32px 72px rgba(0, 0, 0, 0.65);
+    }
+
+    .modal-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 18px;
+    }
+
+    .modal-title {
+      font-size: 17px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+    }
+
+    .close-modal-btn {
+      width: 30px;
+      height: 30px;
+      border-radius: 50%;
+      border: 1px solid var(--border);
+      background: rgba(255, 255, 255, 0.06);
+      color: var(--text-secondary);
+      cursor: pointer;
+      font-size: 14px;
+    }
+
+    .close-modal-btn:hover {
+      color: var(--text);
+      background: rgba(255, 255, 255, 0.12);
+    }
+
+    @media (max-width: 680px) {
+      body { padding: 12px 14px 36px; }
+      header { position: static; padding: 14px; }
+      .panel { padding: 18px; }
+      .settings-row { grid-template-columns: 1fr; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      * { transition: none !important; animation: none !important; }
+    }
+
+    @media (prefers-reduced-transparency: reduce) {
+      header, .modal-overlay { backdrop-filter: none; background: #111113; }
     }
   </style>
 </head>
@@ -2182,282 +2828,374 @@ app.get(["/", "/qr"], async (req, res) => {
   <div class="container">
     <header>
       <div class="brand">
-        <div class="brand-icon">🔄</div>
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/>
+          </svg>
+        </div>
         <div>
-          <h1>WhatsApp Cledson — Disparador Multi-Anúncios Anti-Ban</h1>
-          <p id="accountSubtitle">Sincronizando com a VPS...</p>
+          <h1>iSend</h1>
+          <p id="accountSubtitle">Sincronizando com o servidor</p>
         </div>
       </div>
-      <div class="header-right-actions">
-        <div id="mainNav" class="main-nav">
-          <button class="nav-tab active" id="tabNavDisparo" onclick="switchMainView('disparo')">📢 Disparador</button>
+
+      <div class="header-right">
+        <nav id="mainNav" class="segmented-nav" aria-label="Navegação principal">
+          <button class="nav-tab active" id="tabNavDisparo" onclick="switchMainView('disparo')">Disparador</button>
           <button class="nav-tab" id="tabNavGaleria" onclick="switchMainView('galeria')">
-            🖼️ Banco de Anúncios <span id="galleryBadge" class="radar-badge" style="background:#38bdf8;color:#0b141a;">0</span>
+            Banco de Anúncios <span id="galleryBadge" class="nav-count">0</span>
           </button>
-        </div>
+          <button class="nav-tab" id="tabNavRetorno" onclick="switchMainView('retorno')">Retorno por Grupo</button>
+        </nav>
+
         <div class="header-status-box">
-          <div id="statusPill" class="status-pill wait">⏳ Conectando...</div>
+          <div id="statusPill" class="status-pill"><span class="status-dot"></span><span id="statusPillText">Conectando</span></div>
           <button class="btn" onclick="resetSession()">Trocar Número</button>
         </div>
       </div>
     </header>
 
+    <div id="previewModeBanner" class="alert-banner info">
+      Modo de visualização local ativo. Nenhuma mensagem real será enviada nesta prévia.
+    </div>
+    <div id="accountAlertBanner" class="alert-banner"></div>
+
     <div id="qrSection" class="qr-screen" style="display:none;">
-      <h2>Escaneie o QR Code</h2>
+      <h2>Conectar WhatsApp</h2>
+      <p>Abra o WhatsApp no celular, acesse Dispositivos Conectados e aponte a câmera.</p>
       <div class="qr-wrapper" id="qrBox"><div class="spinner"></div></div>
-      <button class="btn" onclick="resetSession()">🔄 Gerar Novo QR Code</button>
+      <div>
+        <button class="btn" onclick="resetSession()">Gerar Novo QR Code</button>
+      </div>
     </div>
 
     <div id="appSection" class="grid" style="display:none;">
-      <!-- Coluna Esquerda: Anúncios Mesclados -->
+      <!-- Coluna Esquerda: Anúncios e Proteção -->
       <div class="panel">
         <div class="panel-title">
-          <span>1. Anúncios Ativos para Disparo</span>
-          <a href="javascript:void(0)" onclick="switchMainView('galeria')" style="font-size:12.5px;color:#38bdf8;text-decoration:none;font-weight:600;">🖼️ Abrir Banco de Anúncios</a>
+          <span>Anúncios Ativos</span>
+          <a class="link-action" onclick="switchMainView('galeria')">Gerenciar Banco</a>
         </div>
-        <p class="panel-sub">Exibindo apenas os anúncios que você marcou como <strong>"Usar no Disparo"</strong> na sua Galeria. A cada grupo, o sistema alterna entre eles!</p>
+        <p class="panel-sub">Apenas anúncios marcados como ativos entram na rotação entre os grupos.</p>
 
-        <!-- Abas dos Anúncios -->
         <div class="tabs-bar" id="tabsBar"></div>
 
-        <!-- Conteúdo do Anúncio Ativo -->
         <div class="ad-card" id="adEditorCard">
           <div id="adEditorContent">
             <div class="ad-card-header">
-              <input type="text" id="adNameInput" class="ad-name-input" placeholder="Nome do Anúncio" oninput="onAdFieldChange(false)" />
+              <input type="text" id="adNameInput" class="ad-name-input" placeholder="Nome do anúncio" oninput="onAdFieldChange(false)" />
               <label class="ad-toggle-label">
                 <input type="checkbox" id="adEnabledCheck" onchange="onAdFieldChange(true)" checked />
-                Incluir no Disparo
+                Incluir no disparo
               </label>
             </div>
 
-            <label style="font-size:12px;font-weight:600;color:#d1d7db;display:block;margin-bottom:6px;">
-              📸 Foto do Anúncio (Clique, Arraste ou Cole com Ctrl+V)
-            </label>
+            <label class="field-label">Imagem do anúncio (clique ou cole com Ctrl+V)</label>
             <div class="upload-zone" id="uploadZone" onclick="document.getElementById('fileInput').click()">
               <input type="file" id="fileInput" accept="image/*" onchange="handleFileSelect(event)" />
               <div id="uploadPlaceholder">
-                <div style="font-size:26px;margin-bottom:4px;">🖼️</div>
-                <div style="font-size:13px;font-weight:600;color:#fff;">Clique para adicionar foto ou cole (Ctrl+V)</div>
+                <div style="font-size:13.5px;font-weight:500;color:var(--text);">Selecionar imagem</div>
+                <div style="font-size:12px;color:var(--text-tertiary);margin-top:3px;">JPG, PNG ou cole diretamente da área de transferência</div>
               </div>
               <div id="uploadPreview" class="preview-container" style="display:none;">
-                <img id="previewImg" src="" alt="Foto" />
-                <button type="button" class="remove-img-btn" onclick="removeImage(event)">🗑️ Remover Foto</button>
+                <img id="previewImg" src="" alt="Prévia do anúncio" />
+                <button type="button" class="btn btn-danger" onclick="removeImage(event)">Remover imagem</button>
               </div>
             </div>
 
-            <label style="font-size:12px;font-weight:600;color:#d1d7db;display:block;margin-bottom:6px;">
-              📝 Descrição / Legenda
-            </label>
+            <label class="field-label">Descrição / Legenda</label>
             <textarea id="captionInput" placeholder="Digite o texto deste anúncio..." oninput="onAdFieldChange(false)"></textarea>
           </div>
-          <div id="adEditorEmpty" style="display:none;padding:32px 16px;text-align:center;">
-            <div style="font-size:32px;margin-bottom:8px;">🖼️</div>
-            <div style="font-size:15px;font-weight:700;color:#fff;margin-bottom:6px;">Nenhum Anúncio Selecionado no Banco</div>
-            <p style="font-size:13px;color:var(--muted);margin-bottom:16px;">Vá até a aba <strong>Banco de Anúncios</strong> e marque a caixinha "Usar no Disparo" nos produtos que deseja disparar hoje.</p>
-            <button class="btn" style="background:var(--green);color:#0b141a;font-weight:700;" onclick="switchMainView('galeria')">Ir para o Banco de Anúncios</button>
+
+          <div id="adEditorEmpty" style="display:none;padding:28px 16px;text-align:center;">
+            <div style="font-size:15px;font-weight:600;color:var(--text);margin-bottom:6px;">Nenhum anúncio selecionado</div>
+            <p style="font-size:13px;color:var(--text-secondary);margin-bottom:16px;">Acesse o Banco de Anúncios e marque os produtos que deseja enviar hoje.</p>
+            <button class="btn btn-solid-light" onclick="switchMainView('galeria')">Abrir Banco de Anúncios</button>
           </div>
         </div>
 
-        <!-- Modo de Rotação / Mesclagem -->
-        <div class="mode-select-box">
-          <label style="font-size:12.5px;font-weight:600;color:#fff;">🎯 Como mesclar os anúncios entre os grupos?</label>
+        <div class="section-card">
+          <label class="field-label">Rotação entre anúncios</label>
           <select id="rotationModeSelect" onchange="saveAllSettings()">
-            <option value="round_robin">Alternar em Ordem: Anúncio 1 ➔ 2 ➔ 3 (Recomendado)</option>
-            <option value="random">Sorteio Aleatório a cada grupo</option>
+            <option value="round_robin">Alternar em ordem (Anúncio 1, 2, 3...)</option>
+            <option value="random">Sorteio aleatório a cada grupo</option>
           </select>
-          <span style="font-size:11.5px;color:var(--muted);">
-            Cada grupo recebe uma oferta diferente, quebrando o padrão de repetição do algoritmo do WhatsApp.
-          </span>
+          <div style="font-size:12px;color:var(--text-tertiary);margin-top:6px;">
+            Alternar ofertas diferentes reduz repetição e protege a reputação do número.
+          </div>
         </div>
 
-        <!-- Configurações de Intervalo Humano -->
-        <div class="settings-row">
-          <div>
-            <span style="font-size:12px;color:var(--muted);">Espera Mínima (segundos)</span>
-            <input type="number" id="minDelayInput" value="15" min="5" max="300" onchange="saveAllSettings()" />
+        <div class="section-card">
+          <div class="safety-header">
+            <strong>Proteção da Conta e Limites</strong>
+            <div class="safety-meters">
+              <span id="meterHour" class="safety-pill">1h: 0 / 45</span>
+              <span id="meterDay" class="safety-pill">24h: 0 / 180</span>
+            </div>
           </div>
-          <div>
-            <span style="font-size:12px;color:var(--muted);">Espera Máxima (segundos)</span>
-            <input type="number" id="maxDelayInput" value="30" min="10" max="600" onchange="saveAllSettings()" />
+
+          <div class="settings-row">
+            <div>
+              <span class="field-label">Espera mínima (mín. 15s)</span>
+              <input type="number" id="minDelayInput" value="25" min="15" max="600" onchange="saveAllSettings()" />
+            </div>
+            <div>
+              <span class="field-label">Espera máxima (seg)</span>
+              <input type="number" id="maxDelayInput" value="55" min="15" max="900" onchange="saveAllSettings()" />
+            </div>
+          </div>
+
+          <div class="settings-row">
+            <div>
+              <span class="field-label">Descanso a cada (envios)</span>
+              <input type="number" id="batchSizeInput" value="15" min="0" max="100" onchange="saveAllSettings()" />
+            </div>
+            <div>
+              <span class="field-label">Cooldown por grupo (horas)</span>
+              <input type="number" id="groupCooldownInput" value="3" min="0" max="72" onchange="saveAllSettings()" />
+            </div>
+          </div>
+
+          <div class="settings-row">
+            <div>
+              <span class="field-label">Descanso do lote mín (seg)</span>
+              <input type="number" id="batchPauseMinInput" value="180" min="30" max="1800" onchange="saveAllSettings()" />
+            </div>
+            <div>
+              <span class="field-label">Descanso do lote máx (seg)</span>
+              <input type="number" id="batchPauseMaxInput" value="300" min="30" max="3600" onchange="saveAllSettings()" />
+            </div>
+          </div>
+
+          <div class="settings-row">
+            <div>
+              <span class="field-label">Limite por hora (0 = livre)</span>
+              <input type="number" id="maxPerHourInput" value="45" min="0" max="200" onchange="saveAllSettings()" />
+            </div>
+            <div>
+              <span class="field-label">Limite 24h (0 = livre)</span>
+              <input type="number" id="maxPerDayInput" value="180" min="0" max="1000" onchange="saveAllSettings()" />
+            </div>
+          </div>
+
+          <div style="font-size:12px;color:var(--text-tertiary);margin-top:10px;line-height:1.45;">
+            Pausa automática em caso de limite de taxa (429), rejeição ou falhas consecutivas. Grupos atendidos recentemente são pulados automaticamente.
           </div>
         </div>
+
+        <div id="adVarietyWarning" class="alert-banner warn" style="margin-bottom:12px;"></div>
 
         <div class="checkbox-row">
           <label>
             <input type="checkbox" id="typingCheck" checked onchange="saveAllSettings()" />
-            Simular "digitando..." antes de enviar
+            Simular digitação proporcional ao texto
           </label>
           <label>
             <input type="checkbox" id="shuffleCheck" checked onchange="saveAllSettings()" />
             Embaralhar ordem dos grupos
           </label>
+          <label>
+            <input type="checkbox" id="humanHoursCheck" checked onchange="saveAllSettings()" />
+            Respeitar horário humano (08h às 21h)
+          </label>
         </div>
 
-        <div style="display:flex;flex-direction:column;gap:8px;">
+        <div style="display:flex;flex-direction:column;gap:10px;">
           <button id="startBtn" class="btn-primary" onclick="startBroadcast()">
-            🚀 Disparar Ofertas Mescladas (<span id="btnGroupCount">0</span> Grupos)
+            Iniciar Disparo (<span id="btnGroupCount">0</span> grupos)
           </button>
           <div style="display:flex;gap:10px;">
-            <button id="pauseBtn" class="btn" style="display:none;flex:1;background:var(--warn);color:#0b141a;font-weight:700;padding:12px;" onclick="togglePauseBroadcast()">
-              ⏸️ Pausar Disparo
+            <button id="resumePendingBtn" class="btn btn-green" style="display:none;flex:1;padding:11px;" onclick="resumePendingBroadcast()">
+              Retomar Fila Pendente
             </button>
-            <button id="stopBtn" class="btn-stop" style="display:none;flex:1;margin-top:0;" onclick="stopBroadcast()">
-              🛑 Parar Disparo
+            <button id="pauseBtn" class="btn btn-amber" style="display:none;flex:1;padding:11px;" onclick="togglePauseBroadcast()">
+              Pausar Disparo
+            </button>
+            <button id="stopBtn" class="btn btn-danger" style="display:none;flex:1;padding:11px;" onclick="stopBroadcast()">
+              Parar Disparo
             </button>
           </div>
         </div>
       </div>
 
-      <!-- Coluna Direita: Grupos Ativos + Progresso -->
+      <!-- Coluna Direita: Grupos e Progresso -->
       <div class="panel">
         <div class="panel-title">
-          <span>2. Meus Grupos de Vendas (<span id="selectedCounter">0</span> de <span id="totalActiveCounter">0</span> ativos)</span>
-          <button class="btn" onclick="loadGroups(true)" id="refreshGroupsBtn">🔄 Atualizar Grupos</button>
+          <span>Grupos de Vendas (<span id="selectedCounter">0</span> de <span id="totalActiveCounter">0</span>)</span>
+          <button class="btn" onclick="loadGroups(true)" id="refreshGroupsBtn">Atualizar</button>
         </div>
-        <p class="panel-sub">Marque os grupos que receberão as ofertas. Grupos pessoais ou sensíveis podem ser <strong>Ocultados</strong> para nunca receberem mensagens.</p>
+        <p class="panel-sub">Selecione os grupos de destino. Grupos ocultos ficam bloqueados contra qualquer disparo.</p>
 
-        <!-- Sub-abas: Grupos Ativos vs Ocultos -->
         <div class="group-subtabs-bar">
           <button id="groupTabActive" class="nav-tab active" onclick="setGroupFilter('active')">
-            📢 Grupos Ativos (<span id="activeGroupsCount">0</span>)
+            Ativos <span id="activeGroupsCount" class="nav-count">0</span>
           </button>
           <button id="groupTabHidden" class="nav-tab" onclick="setGroupFilter('hidden')">
-            🔒 Ocultos / Bloqueados (<span id="hiddenGroupsCount">0</span>)
+            Ocultos <span id="hiddenGroupsCount" class="nav-count">0</span>
           </button>
         </div>
 
-        <!-- Toolbar para Grupos Ativos -->
         <div class="group-toolbar" id="activeGroupsToolbar">
-          <input type="text" id="groupSearch" class="group-search" placeholder="🔍 Buscar grupo ativo pelo nome..." oninput="renderGroups()" />
+          <input type="text" id="groupSearch" class="group-search" placeholder="Buscar grupo pelo nome..." oninput="renderGroups()" />
           <div class="toolbar-btn-group">
-            <button class="btn" style="background:var(--green);color:#0b141a;font-weight:700;" onclick="selectAllGroups(true)">✓ Selecionar Todos</button>
-            <button class="btn" onclick="selectAllGroups(false)">Desmarcar Todos</button>
+            <button class="btn btn-solid-light" onclick="selectAllGroups(true)">Selecionar Todos</button>
+            <button class="btn" onclick="selectAllGroups(false)">Limpar</button>
           </div>
         </div>
 
-        <!-- Toolbar para Grupos Ocultos -->
         <div class="group-toolbar" id="hiddenGroupsToolbar" style="display:none;">
-          <input type="text" id="hiddenGroupSearch" class="group-search" placeholder="🔍 Buscar nos grupos ocultos..." oninput="renderGroups()" />
+          <input type="text" id="hiddenGroupSearch" class="group-search" placeholder="Buscar nos grupos ocultos..." oninput="renderGroups()" />
           <div class="toolbar-btn-group">
-            <button class="btn" style="background:#38bdf8;color:#0b141a;font-weight:700;" onclick="unhideAllGroups()">👁️ Reexibir Todos</button>
+            <button class="btn" onclick="unhideAllGroups()">Reexibir Todos</button>
           </div>
         </div>
 
         <div class="groups-list" id="groupsList">
-          <div style="padding:24px;text-align:center;color:var(--muted);">Carregando seus grupos...</div>
+          <div style="padding:28px;text-align:center;color:var(--text-secondary);font-size:13px;">Carregando grupos...</div>
         </div>
 
-        <!-- Progresso em Tempo Real -->
         <div class="progress-card">
-          <div style="display:flex;justify-content:space-between;align-items:center;">
-            <strong style="font-size:13.5px;">📊 Progresso do Disparo</strong>
-            <span id="campaignCounters" style="font-size:13px;color:var(--green);font-weight:700;">0 / 0 enviados</span>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+            <strong style="font-size:13.5px;font-weight:600;">Progresso do Disparo</strong>
+            <span id="campaignCounters" style="font-size:12.5px;color:var(--green);font-weight:600;font-variant-numeric:tabular-nums;">0 / 0</span>
           </div>
           <div class="progress-bar-bg"><div class="progress-bar-fill" id="progressBar"></div></div>
-          <div id="campaignStatusText" style="font-size:12.5px;color:var(--muted);">Pronto para disparar.</div>
+          <div id="campaignStatusText" style="font-size:12.5px;color:var(--text-secondary);white-space:pre-line;">Pronto para disparar.</div>
           <div class="logs-box" id="logsBox">
-            <div style="color:var(--muted);">Os envios aparecerão aqui em tempo real...</div>
+            <div style="color:var(--text-tertiary);">Os registros de envio aparecerão aqui em tempo real.</div>
           </div>
         </div>
       </div>
     </div>
 
-    <!-- ABA 2: BANCO DE ANÚNCIOS / GALERIA -->
-    <div id="galeriaSection" class="panel" style="display:none;margin-top:20px;">
+    <!-- ABA 2: BANCO DE ANÚNCIOS -->
+    <div id="galeriaSection" class="panel" style="display:none;">
       <div class="panel-title">
-        <span>🖼️ Banco de Anúncios Salvos (Sua Galeria Permanente)</span>
-        <div style="display:flex;gap:8px;">
-          <button class="btn" style="background:var(--green);color:#0b141a;font-weight:700;" onclick="createAdInGallery()">+ Criar Novo Anúncio</button>
+        <span>Banco de Anúncios</span>
+        <button class="btn btn-solid-light" onclick="createAdInGallery()">Novo Anúncio</button>
+      </div>
+      <p class="panel-sub">Todos os anúncios ficam salvos permanentemente. Ative os produtos que deseja incluir na rotação.</p>
+
+      <div style="margin-bottom:16px;">
+        <input type="text" id="gallerySearch" class="group-search" placeholder="Buscar por título ou modelo..." oninput="renderGalleryGrid()" />
+      </div>
+
+      <div class="gallery-grid" id="galleryGrid"></div>
+    </div>
+
+    <!-- ABA 3: RETORNO POR GRUPO -->
+    <div id="retornoSection" class="panel" style="display:none;">
+      <div class="panel-title">
+        <span>Retorno por Grupo</span>
+        <button class="btn" onclick="loadLeadsRanking()">Atualizar Ranking</button>
+      </div>
+      <p class="panel-sub">Acompanha quantas pessoas únicas de cada grupo entraram em contato no privado após os disparos.</p>
+
+      <div class="safety-meters" style="margin-bottom:16px;">
+        <span class="safety-pill" id="leadsTotalPill">Clientes rastreados: 0</span>
+        <span class="safety-pill warn" id="leadsZeroPill">Ativos com 0 chamados: 0</span>
+        <span class="safety-pill" id="leadsBestPill">Melhor grupo: —</span>
+      </div>
+
+      <div class="group-toolbar" style="margin-bottom:14px;">
+        <input type="text" id="leadsSearch" class="group-search" placeholder="Filtrar grupo no ranking..." oninput="renderLeadsRanking()" />
+        <div class="toolbar-btn-group">
+          <button id="sortLeastBtn" class="btn btn-solid-light" onclick="setLeadsSort('least')">Menos Chamados</button>
+          <button id="sortMostBtn" class="btn" onclick="setLeadsSort('most')">Mais Chamados</button>
         </div>
       </div>
-      <p class="panel-sub">
-        Todos os seus anúncios ficam salvos aqui para sempre. Você nunca mais precisa digitar do zero! 
-        Basta <strong>marcar a caixinha "Usar no Disparo"</strong> nos anúncios que quiser enviar hoje.
-      </p>
 
-      <div style="display:flex;gap:10px;margin-bottom:16px;">
-        <input type="text" id="gallerySearch" class="group-search" placeholder="🔍 Buscar no banco por título ou modelo (ex: 17E, 15 Pro, iPad)..." oninput="renderGalleryGrid()" />
-      </div>
-
-      <div class="gallery-grid" id="galleryGrid">
-        <!-- Cards dos Anúncios -->
+      <div class="groups-list" id="leadsRankingList" style="max-height:520px;">
+        <div style="padding:28px;text-align:center;color:var(--text-secondary);font-size:13px;">Carregando ranking...</div>
       </div>
     </div>
   </div>
 
-  <!-- MODAL PARA EDITAR / CRIAR ANÚNCIO DIRETO NA GALERIA -->
-  <div id="editAdModal" class="modal-overlay" style="display:none;">
+  <!-- MODAL DE ANÚNCIO -->
+  <div id="editAdModal" class="modal-overlay">
     <div class="modal-card">
       <div class="modal-header">
-        <div class="modal-title" id="modalTitle">✏️ Editar Anúncio</div>
-        <button class="close-modal-btn" onclick="closeEditModal()">✕</button>
+        <div class="modal-title" id="modalTitle">Editar Anúncio</div>
+        <button class="close-modal-btn" onclick="closeEditModal()" aria-label="Fechar">×</button>
       </div>
 
       <div style="margin-bottom:14px;">
-        <label style="font-size:12.5px;font-weight:600;color:#d1d7db;display:block;margin-bottom:6px;">
-          🏷️ Nome / Identificador do Anúncio (ex: iPhone 13 PM, 17E Lacrado, iPad)
-        </label>
-        <input type="text" id="modalAdName" class="ad-name-input" style="width:100%;" placeholder="Nome do Anúncio" />
+        <label class="field-label">Identificador do anúncio</label>
+        <input type="text" id="modalAdName" placeholder="Ex.: iPhone 17E Lacrado" />
       </div>
 
       <div style="margin-bottom:14px;">
-        <label style="font-size:12.5px;font-weight:600;color:#d1d7db;display:block;margin-bottom:6px;">
-          📸 Foto do Anúncio
-        </label>
+        <label class="field-label">Imagem do anúncio</label>
         <div class="upload-zone" id="modalUploadZone" onclick="document.getElementById('modalFileInput').click()">
           <input type="file" id="modalFileInput" accept="image/*" onchange="handleModalFileSelect(event)" />
           <div id="modalUploadPlaceholder">
-            <div style="font-size:26px;margin-bottom:4px;">🖼️</div>
-            <div style="font-size:13px;font-weight:600;color:#fff;">Clique para adicionar foto ou cole (Ctrl+V)</div>
+            <div style="font-size:13.5px;font-weight:500;color:var(--text);">Selecionar imagem</div>
           </div>
           <div id="modalUploadPreview" class="preview-container" style="display:none;">
-            <img id="modalPreviewImg" src="" alt="Foto" />
-            <button type="button" class="remove-img-btn" onclick="removeModalImage(event)">🗑️ Remover Foto</button>
+            <img id="modalPreviewImg" src="" alt="Prévia" />
+            <button type="button" class="btn btn-danger" onclick="removeModalImage(event)">Remover imagem</button>
           </div>
         </div>
       </div>
 
-      <div style="margin-bottom:14px;">
-        <label style="font-size:12.5px;font-weight:600;color:#d1d7db;display:block;margin-bottom:6px;">
-          📝 Texto / Legenda Completa
-        </label>
-        <textarea id="modalCaptionInput" placeholder="Cole ou digite a descrição do anúncio..." style="min-height:160px;margin-bottom:4px;"></textarea>
+      <div style="margin-bottom:16px;">
+        <label class="field-label">Legenda completa</label>
+        <textarea id="modalCaptionInput" placeholder="Digite a descrição do anúncio..." style="min-height:150px;"></textarea>
       </div>
 
-      <div class="modal-footer" style="display:flex;align-items:center;justify-content:space-between;margin-top:16px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;">
         <label class="select-tag">
           <input type="checkbox" id="modalAdEnabledCheck" checked />
-          <span>✅ Incluir este anúncio no Disparo</span>
+          <span>Incluir no disparo</span>
         </label>
-        <div class="modal-btn-row" style="display:flex;gap:8px;">
+        <div style="display:flex;gap:8px;">
           <button class="btn" onclick="closeEditModal()">Cancelar</button>
-          <button class="btn" style="background:var(--green);color:#0b141a;font-weight:700;" onclick="saveAdFromModal()">💾 Salvar Anúncio</button>
+          <button class="btn btn-solid-light" onclick="saveAdFromModal()">Salvar Anúncio</button>
         </div>
       </div>
     </div>
   </div>
 
   <script>
-    let currentMainView = 'disparo'; // 'disparo' | 'galeria'
+    const isPreviewMode = new URLSearchParams(window.location.search).get('preview') === '1';
+    let currentMainView = 'disparo';
+    let leadsSortMode = 'least';
+    let leadsRankingData = [];
+    let adsList = [];
+    let currentAdIndex = 0;
+    let allGroups = [];
+    let selectedSet = new Set();
+    let hiddenSet = new Set();
+    let currentGroupFilter = 'active';
+    let groupsLoadedOnce = false;
+    let editingAdId = null;
+    let modalImageData = null;
+    let saveAdsTimeout = null;
+    let initialDataLoaded = false;
+    let isPollingStatus = false;
 
     function switchMainView(view) {
       currentMainView = view;
       document.getElementById('tabNavDisparo').className = 'nav-tab' + (view === 'disparo' ? ' active' : '');
       document.getElementById('tabNavGaleria').className = 'nav-tab' + (view === 'galeria' ? ' active' : '');
-      
+      const tabRet = document.getElementById('tabNavRetorno');
+      if (tabRet) tabRet.className = 'nav-tab' + (view === 'retorno' ? ' active' : '');
+
       const appSec = document.getElementById('appSection');
       const galeriaSec = document.getElementById('galeriaSection');
-      
+      const retornoSec = document.getElementById('retornoSection');
+
+      appSec.style.display = view === 'disparo' ? 'grid' : 'none';
+      galeriaSec.style.display = view === 'galeria' ? 'block' : 'none';
+      if (retornoSec) retornoSec.style.display = view === 'retorno' ? 'block' : 'none';
+
       if (view === 'disparo') {
-        appSec.style.display = 'grid';
-        galeriaSec.style.display = 'none';
         renderTabs();
         loadCurrentAdIntoEditor();
-      } else {
-        appSec.style.display = 'none';
-        galeriaSec.style.display = 'block';
+      } else if (view === 'galeria') {
         renderGalleryGrid();
+      } else if (view === 'retorno') {
+        loadLeadsRanking();
       }
     }
 
@@ -2465,8 +3203,7 @@ app.get(["/", "/qr"], async (req, res) => {
       const badge = document.getElementById('galleryBadge');
       if (badge) {
         const activeCount = adsList.filter(a => a.enabled).length;
-        badge.innerText = activeCount + ' / ' + adsList.length;
-        badge.title = activeCount + ' anúncios marcados para disparo de um total de ' + adsList.length + ' salvos';
+        badge.innerText = activeCount + '/' + adsList.length;
       }
     }
 
@@ -2482,34 +3219,24 @@ app.get(["/", "/qr"], async (req, res) => {
       });
 
       if (adsList.length === 0) {
-        container.innerHTML = \`
-          <div style="grid-column: 1 / -1; padding:48px 24px;text-align:center;background:var(--card);border-radius:14px;border:1px dashed var(--border);">
-            <div style="font-size:36px;margin-bottom:10px;">📦</div>
-            <div style="font-size:16px;font-weight:700;color:#fff;margin-bottom:6px;">Nenhum anúncio salvo ainda</div>
-            <p style="font-size:13px;color:var(--muted);margin-bottom:16px;">Crie seu primeiro anúncio para guardar na galeria permanente!</p>
-            <button class="btn" style="background:var(--green);color:#0b141a;font-weight:700;" onclick="createAdInGallery()">+ Criar Anúncio Agora</button>
-          </div>
-        \`;
+        container.innerHTML = '<div style="grid-column:1/-1;padding:40px;text-align:center;color:var(--text-secondary);">Nenhum anúncio salvo.</div>';
         return;
       }
-
       if (filtered.length === 0) {
-        container.innerHTML = '<div style="grid-column: 1 / -1; padding:30px;text-align:center;color:var(--muted);">Nenhum anúncio encontrado com essa busca.</div>';
+        container.innerHTML = '<div style="grid-column:1/-1;padding:30px;text-align:center;color:var(--text-secondary);">Nenhum anúncio encontrado.</div>';
         return;
       }
 
-      container.innerHTML = filtered.map((ad, idx) => {
+      container.innerHTML = filtered.map(ad => {
         const realIndex = adsList.findIndex(a => a.id === ad.id);
         const hasImg = !!ad.imageBase64;
         const isEnabled = !!ad.enabled;
-
-        const imgHtml = hasImg 
-          ? '<img src="' + ad.imageBase64 + '" class="gallery-thumb" alt="Foto" />'
-          : '<div class="gallery-thumb-placeholder">📷 Sem foto anexada</div>';
-
+        const imgHtml = hasImg
+          ? '<img src="' + ad.imageBase64 + '" class="gallery-thumb" alt="Imagem" />'
+          : '<div class="gallery-thumb-placeholder">Sem imagem</div>';
         const titleText = ad.name || 'Anúncio sem nome';
-        const captionText = ad.caption || '<em>(Sem texto/legenda cadastrada)</em>';
-        const statusText = isEnabled ? '✅ Usar no Disparo' : '⏸️ Pausado';
+        const captionText = ad.caption || 'Sem legenda cadastrada';
+        const statusText = isEnabled ? 'Ativo no disparo' : 'Pausado';
 
         return \`
           <div class="gallery-card \${isEnabled ? 'selected-for-campaign' : ''}">
@@ -2518,15 +3245,14 @@ app.get(["/", "/qr"], async (req, res) => {
               <div class="gallery-card-title">\${titleText}</div>
               <div class="gallery-card-caption">\${captionText}</div>
             </div>
-
             <div class="gallery-actions">
-              <label class="select-tag" title="Marque para incluir este anúncio na rotação de envio nos grupos">
+              <label class="select-tag">
                 <input type="checkbox" \${isEnabled ? 'checked' : ''} onchange="toggleGalleryAdSelect('\${ad.id}')" />
                 <span>\${statusText}</span>
               </label>
               <div style="margin-left:auto;display:flex;gap:6px;">
-                <button class="btn" style="padding:6px 10px;font-size:12px;" onclick="editAdFromGallery(\${realIndex})" title="Editar foto e texto">✏️ Editar</button>
-                <button class="btn" style="padding:6px 10px;font-size:12px;background:rgba(239,68,68,0.15);color:#f87171;border-color:rgba(239,68,68,0.3);" onclick="deleteAdFromGallery('\${ad.id}')" title="Excluir este anúncio permanentemente">🗑️</button>
+                <button class="btn" style="padding:5px 10px;font-size:12px;" onclick="editAdFromGallery(\${realIndex})">Editar</button>
+                <button class="btn btn-danger" style="padding:5px 10px;font-size:12px;" onclick="deleteAdFromGallery('\${ad.id}')">Excluir</button>
               </div>
             </div>
           </div>
@@ -2547,29 +3273,16 @@ app.get(["/", "/qr"], async (req, res) => {
     function deleteAdFromGallery(id) {
       const ad = adsList.find(a => a.id === id);
       if (!ad) return;
-      if (!confirm('Deseja realmente excluir o anúncio "' + (ad.name || 'Sem nome') + '" permanentemente do banco?')) {
-        return;
-      }
+      if (!confirm('Excluir permanentemente o anúncio "' + (ad.name || 'Sem nome') + '"?')) return;
       adsList = adsList.filter(a => a.id !== id);
       if (adsList.length === 0) {
-        adsList.push({
-          id: 'ad_' + Date.now(),
-          name: 'Anúncio 1',
-          caption: '',
-          enabled: true,
-          imageBase64: null
-        });
+        adsList.push({ id: 'ad_' + Date.now(), name: 'Anúncio 1', caption: '', enabled: true, imageBase64: null });
       }
-      if (currentAdIndex >= adsList.length) {
-        currentAdIndex = Math.max(0, adsList.length - 1);
-      }
+      if (currentAdIndex >= adsList.length) currentAdIndex = Math.max(0, adsList.length - 1);
       renderTabs();
       renderGalleryGrid();
       debounceSaveAds();
     }
-
-    let editingAdId = null;
-    let modalImageData = null;
 
     function openEditModal(adId) {
       editingAdId = adId;
@@ -2585,13 +3298,13 @@ app.get(["/", "/qr"], async (req, res) => {
       if (adId) {
         const ad = adsList.find(a => a.id === adId);
         if (!ad) return;
-        title.innerText = '✏️ Editar Anúncio (' + (ad.name || 'Sem nome') + ')';
+        title.innerText = 'Editar Anúncio';
         nameInput.value = ad.name || '';
         captionInput.value = ad.caption || '';
         enabledCheck.checked = !!ad.enabled;
         modalImageData = ad.imageBase64 || null;
       } else {
-        title.innerText = '➕ Criar Novo Anúncio';
+        title.innerText = 'Novo Anúncio';
         nameInput.value = 'Anúncio ' + (adsList.length + 1);
         captionInput.value = '';
         enabledCheck.checked = true;
@@ -2607,7 +3320,6 @@ app.get(["/", "/qr"], async (req, res) => {
         placeholder.style.display = 'block';
         preview.style.display = 'none';
       }
-
       modal.style.display = 'flex';
     }
 
@@ -2653,15 +3365,8 @@ app.get(["/", "/qr"], async (req, res) => {
           ad.imageBase64 = modalImageData;
         }
       } else {
-        adsList.push({
-          id: 'ad_' + Date.now(),
-          name,
-          caption,
-          enabled,
-          imageBase64: modalImageData
-        });
+        adsList.push({ id: 'ad_' + Date.now(), name, caption, enabled, imageBase64: modalImageData });
       }
-
       closeEditModal();
       renderTabs();
       renderGalleryGrid();
@@ -2677,15 +3382,6 @@ app.get(["/", "/qr"], async (req, res) => {
       openEditModal(null);
     }
 
-    let adsList = [];
-    let currentAdIndex = 0;
-    let allGroups = [];
-    let selectedSet = new Set();
-    let hiddenSet = new Set();
-    let currentGroupFilter = 'active';
-    let groupsLoadedOnce = false;
-
-    // Gerenciamento de Anúncios e Abas (Mostra apenas os selecionados para disparo)
     function renderTabs(reloadEditor = true) {
       const bar = document.getElementById('tabsBar');
       const contentDiv = document.getElementById('adEditorContent');
@@ -2693,7 +3389,7 @@ app.get(["/", "/qr"], async (req, res) => {
       const activeAds = adsList.filter(a => a.enabled);
 
       if (activeAds.length === 0) {
-        bar.innerHTML = '<span style="font-size:13px;color:var(--warn);font-weight:600;">⚠️ Nenhum anúncio selecionado para disparo.</span>';
+        bar.innerHTML = '<span style="font-size:12.5px;color:var(--amber);font-weight:500;">Nenhum anúncio selecionado para disparo.</span>';
         if (contentDiv) contentDiv.style.display = 'none';
         if (emptyDiv) emptyDiv.style.display = 'block';
         return;
@@ -2702,7 +3398,6 @@ app.get(["/", "/qr"], async (req, res) => {
       if (contentDiv) contentDiv.style.display = 'block';
       if (emptyDiv) emptyDiv.style.display = 'none';
 
-      // Se o anúncio atual não estiver mais entre os ativos, aponta para o primeiro ativo
       const curAd = adsList[currentAdIndex];
       let needsIndexReset = false;
       if (!curAd || !curAd.enabled) {
@@ -2723,13 +3418,10 @@ app.get(["/", "/qr"], async (req, res) => {
             \${ad.name || 'Anúncio'}
           </button>
         \`;
-      }).join('') + \`
-        <button class="btn" onclick="switchMainView('galeria')" title="Gerenciar todos os anúncios no banco">🖼️ Gerenciar no Banco</button>
-      \`;
+      }).join('');
 
-      if (reloadEditor || needsIndexReset) {
-        loadCurrentAdIntoEditor();
-      }
+      if (reloadEditor || needsIndexReset) loadCurrentAdIntoEditor();
+      updateAdVarietyWarning();
     }
 
     function switchTab(index) {
@@ -2740,51 +3432,32 @@ app.get(["/", "/qr"], async (req, res) => {
     function loadCurrentAdIntoEditor() {
       const ad = adsList[currentAdIndex];
       if (!ad) return;
-      const nameEl = document.getElementById('adNameInput');
-      const checkEl = document.getElementById('adEnabledCheck');
-      const capEl = document.getElementById('captionInput');
-      if (nameEl) nameEl.value = ad.name || '';
-      if (checkEl) checkEl.checked = !!ad.enabled;
-      if (capEl) capEl.value = ad.caption || '';
+      document.getElementById('adNameInput').value = ad.name || '';
+      document.getElementById('adEnabledCheck').checked = !!ad.enabled;
+      document.getElementById('captionInput').value = ad.caption || '';
 
       const placeholder = document.getElementById('uploadPlaceholder');
       const preview = document.getElementById('uploadPreview');
       const previewImg = document.getElementById('previewImg');
 
       if (ad.imageBase64) {
-        if (previewImg) previewImg.src = ad.imageBase64;
-        if (placeholder) placeholder.style.display = 'none';
-        if (preview) preview.style.display = 'block';
+        previewImg.src = ad.imageBase64;
+        placeholder.style.display = 'none';
+        preview.style.display = 'block';
       } else {
-        if (previewImg) previewImg.src = '';
-        if (placeholder) placeholder.style.display = 'block';
-        if (preview) preview.style.display = 'none';
+        previewImg.src = '';
+        placeholder.style.display = 'block';
+        preview.style.display = 'none';
       }
     }
 
     function onAdFieldChange(reloadEditor = false) {
       const ad = adsList[currentAdIndex];
       if (!ad) return;
-      const nameEl = document.getElementById('adNameInput');
-      const checkEl = document.getElementById('adEnabledCheck');
-      const capEl = document.getElementById('captionInput');
-      if (nameEl) ad.name = nameEl.value;
-      if (checkEl) ad.enabled = checkEl.checked;
-      if (capEl) ad.caption = capEl.value;
+      ad.name = document.getElementById('adNameInput').value;
+      ad.enabled = document.getElementById('adEnabledCheck').checked;
+      ad.caption = document.getElementById('captionInput').value;
       renderTabs(reloadEditor);
-      debounceSaveAds();
-    }
-
-    function addNewAd() {
-      const num = adsList.length + 1;
-      adsList.push({
-        id: 'ad_' + Date.now(),
-        name: 'Anúncio ' + num,
-        enabled: true,
-        caption: '',
-        imageBase64: null
-      });
-      switchTab(adsList.length - 1);
       debounceSaveAds();
     }
 
@@ -2816,7 +3489,6 @@ app.get(["/", "/qr"], async (req, res) => {
       }
     }
 
-    // Suporte a colar foto (Ctrl+V)
     window.addEventListener('paste', (e) => {
       const items = e.clipboardData?.items || [];
       for (const item of items) {
@@ -2840,8 +3512,8 @@ app.get(["/", "/qr"], async (req, res) => {
       }
     });
 
-    let saveAdsTimeout = null;
     function debounceSaveAds() {
+      if (isPreviewMode) return;
       clearTimeout(saveAdsTimeout);
       saveAdsTimeout = setTimeout(() => {
         fetch('/ads', {
@@ -2852,32 +3524,19 @@ app.get(["/", "/qr"], async (req, res) => {
       }, 500);
     }
 
-    // Gerenciamento de Grupos
     function setGroupFilter(filter) {
       currentGroupFilter = filter;
-      const tabActive = document.getElementById('groupTabActive');
-      const tabHidden = document.getElementById('groupTabHidden');
-      if (tabActive && tabHidden) {
-        if (filter === 'active') {
-          tabActive.classList.add('active');
-          tabHidden.classList.remove('active');
-        } else {
-          tabActive.classList.remove('active');
-          tabHidden.classList.add('active');
-        }
-      }
-      const activeToolbar = document.getElementById('activeGroupsToolbar');
-      const hiddenToolbar = document.getElementById('hiddenGroupsToolbar');
-      if (activeToolbar && hiddenToolbar) {
-        activeToolbar.style.display = filter === 'active' ? 'flex' : 'none';
-        hiddenToolbar.style.display = filter === 'hidden' ? 'flex' : 'none';
-      }
+      document.getElementById('groupTabActive').classList.toggle('active', filter === 'active');
+      document.getElementById('groupTabHidden').classList.toggle('active', filter === 'hidden');
+      document.getElementById('activeGroupsToolbar').style.display = filter === 'active' ? 'flex' : 'none';
+      document.getElementById('hiddenGroupsToolbar').style.display = filter === 'hidden' ? 'flex' : 'none';
       renderGroups();
     }
 
     async function loadGroups(forceRefresh = false) {
+      if (isPreviewMode) return;
       const btn = document.getElementById('refreshGroupsBtn');
-      if (btn) btn.innerText = '⏳ Buscando...';
+      if (btn) btn.innerText = 'Atualizando...';
       try {
         const res = await fetch('/groups' + (forceRefresh ? '?refresh=1' : ''));
         const data = await res.json();
@@ -2886,26 +3545,23 @@ app.get(["/", "/qr"], async (req, res) => {
         if (Array.isArray(data.selectedGroups) && !groupsLoadedOnce) {
           selectedSet = new Set(data.selectedGroups.filter(id => !hiddenSet.has(id)));
         }
-        // Limpa seleções de grupos que já não existem ou estão ocultos
-        const validGroupIds = new Set(allGroups.map(g => g.id));
+        const validIds = new Set(allGroups.map(g => g.id));
         for (const sid of Array.from(selectedSet)) {
-          if (!validGroupIds.has(sid) || hiddenSet.has(sid)) {
-            selectedSet.delete(sid);
-          }
+          if (!validIds.has(sid) || hiddenSet.has(sid)) selectedSet.delete(sid);
         }
         groupsLoadedOnce = true;
         renderGroups();
       } catch (e) {
         console.error('Erro ao carregar grupos:', e);
       } finally {
-        if (btn) btn.innerText = '🔄 Atualizar Grupos';
+        if (btn) btn.innerText = 'Atualizar';
       }
     }
 
     function renderGroups() {
       const container = document.getElementById('groupsList');
-      const searchInput = currentGroupFilter === 'active' 
-        ? document.getElementById('groupSearch') 
+      const searchInput = currentGroupFilter === 'active'
+        ? document.getElementById('groupSearch')
         : document.getElementById('hiddenGroupSearch');
       const query = (searchInput?.value || '').toLowerCase().trim();
 
@@ -2913,34 +3569,19 @@ app.get(["/", "/qr"], async (req, res) => {
       const hiddenGroups = allGroups.filter(g => hiddenSet.has(g.id));
       const activeSelectedCount = activeGroups.filter(g => selectedSet.has(g.id)).length;
 
-      const activeCountEl = document.getElementById('activeGroupsCount');
-      const hiddenCountEl = document.getElementById('hiddenGroupsCount');
-      const selectedCounterEl = document.getElementById('selectedCounter');
-      const totalActiveCounterEl = document.getElementById('totalActiveCounter');
-      const btnGroupCountEl = document.getElementById('btnGroupCount');
-
-      if (activeCountEl) activeCountEl.innerText = activeGroups.length;
-      if (hiddenCountEl) hiddenCountEl.innerText = hiddenGroups.length;
-      if (selectedCounterEl) selectedCounterEl.innerText = activeSelectedCount;
-      if (totalActiveCounterEl) totalActiveCounterEl.innerText = activeGroups.length;
-      if (btnGroupCountEl) btnGroupCountEl.innerText = activeSelectedCount;
+      document.getElementById('activeGroupsCount').innerText = activeGroups.length;
+      document.getElementById('hiddenGroupsCount').innerText = hiddenGroups.length;
+      document.getElementById('selectedCounter').innerText = activeSelectedCount;
+      document.getElementById('totalActiveCounter').innerText = activeGroups.length;
+      document.getElementById('btnGroupCount').innerText = activeSelectedCount;
+      updateAdVarietyWarning();
 
       if (currentGroupFilter === 'active') {
         const filtered = activeGroups.filter(g => (g.subject || '').toLowerCase().includes(query));
-
-        if (allGroups.length === 0) {
-          container.innerHTML = '<div style="padding:24px;text-align:center;color:var(--muted);">Nenhum grupo encontrado na conta.</div>';
-          return;
-        }
-        if (activeGroups.length === 0) {
-          container.innerHTML = '<div style="padding:24px;text-align:center;color:var(--muted);">Todos os seus grupos estão ocultos! Abra a aba "Ocultos" acima para reexibir.</div>';
-          return;
-        }
         if (filtered.length === 0) {
-          container.innerHTML = '<div style="padding:24px;text-align:center;color:var(--muted);">Nenhum grupo ativo corresponde à busca.</div>';
+          container.innerHTML = '<div style="padding:28px;text-align:center;color:var(--text-secondary);font-size:13px;">Nenhum grupo ativo encontrado.</div>';
           return;
         }
-
         container.innerHTML = filtered.map(g => {
           const isSel = selectedSet.has(g.id);
           const safeName = (g.subject || 'Grupo sem nome').replace(/"/g, '&quot;');
@@ -2951,46 +3592,28 @@ app.get(["/", "/qr"], async (req, res) => {
                 <div class="group-name" title="\${safeName}">\${safeName}</div>
               </div>
               <div class="group-right">
-                <span class="group-meta">👥 \${g.size || 0}</span>
-                <button type="button" class="btn-hide-group" title="Ocultar para nunca enviar anúncios a este grupo" onclick="event.stopPropagation(); toggleHideGroup('\${g.id}', true)">
-                  🚫 Ocultar
-                </button>
+                <span class="group-meta">\${g.size || 0} membros</span>
+                <button type="button" class="btn-ghost-sm" onclick="event.stopPropagation(); toggleHideGroup('\${g.id}', true)">Ocultar</button>
               </div>
             </div>
           \`;
         }).join('');
       } else {
-        // Aba de Grupos Ocultos (Blindados)
         const filtered = hiddenGroups.filter(g => (g.subject || '').toLowerCase().includes(query));
-        const banner = \`
-          <div style="background:rgba(239,68,68,0.08);border:1px solid rgba(239,68,68,0.25);border-radius:8px;padding:10px 14px;margin:8px;font-size:12.5px;color:#fca5a5;display:flex;align-items:center;gap:8px;">
-            <span style="font-size:16px;">🔒</span>
-            <div><strong>100% Blindados:</strong> Estes grupos nunca receberão anúncios nos disparos automáticos.</div>
-          </div>
-        \`;
-
-        if (hiddenGroups.length === 0) {
-          container.innerHTML = banner + '<div style="padding:24px;text-align:center;color:var(--muted);">Nenhum grupo oculto no momento. Para proteger um grupo de receber anúncios, clique em "🚫 Ocultar" na lista ativa.</div>';
-          return;
-        }
         if (filtered.length === 0) {
-          container.innerHTML = banner + '<div style="padding:24px;text-align:center;color:var(--muted);">Nenhum grupo oculto corresponde à busca.</div>';
+          container.innerHTML = '<div style="padding:28px;text-align:center;color:var(--text-secondary);font-size:13px;">Nenhum grupo oculto.</div>';
           return;
         }
-
-        container.innerHTML = banner + filtered.map(g => {
+        container.innerHTML = filtered.map(g => {
           const safeName = (g.subject || 'Grupo sem nome').replace(/"/g, '&quot;');
           return \`
-            <div class="group-item" style="opacity:0.95;">
+            <div class="group-item" style="cursor:default;">
               <div class="group-left">
-                <span style="font-size:15px;color:#ef4444;" title="Grupo Blindado / Oculto">🔒</span>
-                <div class="group-name" style="color:#d1d7db;" title="\${safeName}">\${safeName}</div>
+                <div class="group-name" style="color:var(--text-secondary);" title="\${safeName}">\${safeName}</div>
               </div>
               <div class="group-right">
-                <span class="group-meta">👥 \${g.size || 0}</span>
-                <button type="button" class="btn-unhide-group" title="Reexibir grupo na lista ativa" onclick="event.stopPropagation(); toggleHideGroup('\${g.id}', false)">
-                  👁️ Reexibir
-                </button>
+                <span class="group-meta">\${g.size || 0} membros</span>
+                <button type="button" class="btn-ghost-sm" onclick="event.stopPropagation(); toggleHideGroup('\${g.id}', false)">Reexibir</button>
               </div>
             </div>
           \`;
@@ -3019,7 +3642,7 @@ app.get(["/", "/qr"], async (req, res) => {
 
     function unhideAllGroups() {
       if (hiddenSet.size === 0) return;
-      if (!confirm('Deseja realmente reexibir todos os grupos ocultos na lista ativa?')) return;
+      if (!confirm('Reexibir todos os grupos ocultos na lista ativa?')) return;
       hiddenSet.clear();
       renderGroups();
       saveAllSettings();
@@ -3028,9 +3651,7 @@ app.get(["/", "/qr"], async (req, res) => {
     function selectAllGroups(select) {
       if (select) {
         for (const g of allGroups) {
-          if (!hiddenSet.has(g.id)) {
-            selectedSet.add(g.id);
-          }
+          if (!hiddenSet.has(g.id)) selectedSet.add(g.id);
         }
       } else {
         selectedSet.clear();
@@ -3039,48 +3660,130 @@ app.get(["/", "/qr"], async (req, res) => {
       saveAllSettings();
     }
 
-    async function saveAllSettings() {
-      const minDelaySec = parseInt(document.getElementById('minDelayInput').value, 10) || 15;
-      const maxDelaySec = parseInt(document.getElementById('maxDelayInput').value, 10) || 30;
-      const simulateTyping = document.getElementById('typingCheck').checked;
-      const shuffleGroups = document.getElementById('shuffleCheck').checked;
-      const rotationMode = document.getElementById('rotationModeSelect').value;
+    function setLeadsSort(mode) {
+      leadsSortMode = mode;
+      document.getElementById('sortLeastBtn').className = mode === 'least' ? 'btn btn-solid-light' : 'btn';
+      document.getElementById('sortMostBtn').className = mode === 'most' ? 'btn btn-solid-light' : 'btn';
+      loadLeadsRanking();
+    }
 
+    async function loadLeadsRanking() {
+      if (isPreviewMode) {
+        renderLeadsRanking();
+        return;
+      }
+      try {
+        const res = await fetch('/leads/ranking?sort=' + encodeURIComponent(leadsSortMode));
+        const data = await res.json();
+        leadsRankingData = Array.isArray(data.items) ? data.items : [];
+        const s = data.summary || {};
+        document.getElementById('leadsTotalPill').innerText = 'Clientes rastreados: ' + (s.totalUniqueLeads || 0);
+        document.getElementById('leadsZeroPill').innerText = 'Ativos com 0 chamados: ' + (s.zeroLeadGroups || 0);
+        document.getElementById('leadsBestPill').innerText = 'Melhor grupo: ' + (s.bestGroup ? (s.bestGroup.subject + ' (' + s.bestGroup.uniqueLeads + ')') : '—');
+        renderLeadsRanking();
+      } catch (e) {
+        console.error('Erro ao carregar ranking:', e);
+      }
+    }
+
+    function renderLeadsRanking() {
+      const container = document.getElementById('leadsRankingList');
+      if (!container) return;
+      const q = (document.getElementById('leadsSearch')?.value || '').toLowerCase().trim();
+      const filtered = leadsRankingData.filter(item => (item.subject || '').toLowerCase().includes(q));
+      if (filtered.length === 0) {
+        container.innerHTML = '<div style="padding:28px;text-align:center;color:var(--text-secondary);font-size:13px;">Nenhum grupo encontrado.</div>';
+        return;
+      }
+      container.innerHTML = filtered.map(item => {
+        const safeName = (item.subject || item.jid).replace(/"/g, '&quot;');
+        const isHidden = hiddenSet.has(item.jid);
+        const leadColor = item.uniqueLeads === 0 ? '#ff9a93' : 'var(--green)';
+        const actionBtn = isHidden
+          ? \`<button type="button" class="btn-ghost-sm" onclick="toggleHideGroup('\${item.jid}', false); setTimeout(loadLeadsRanking, 250);">Reexibir</button>\`
+          : \`<button type="button" class="btn-ghost-sm" onclick="toggleHideGroup('\${item.jid}', true); setTimeout(loadLeadsRanking, 250);">Ocultar</button>\`;
+        return \`
+          <div class="group-item" style="cursor:default;">
+            <div class="group-left">
+              <div class="group-name" title="\${safeName}">\${safeName}\${isHidden ? ' (Oculto)' : ''}</div>
+            </div>
+            <div class="group-right">
+              <span class="group-meta" style="color:\${leadColor};font-weight:600;">\${item.uniqueLeads} chamados</span>
+              <span class="group-meta">\${item.sendsCount} envios</span>
+              <span class="group-meta">\${item.size || 0} membros</span>
+              \${actionBtn}
+            </div>
+          </div>
+        \`;
+      }).join('');
+    }
+
+    function updateAdVarietyWarning() {
+      const box = document.getElementById('adVarietyWarning');
+      if (!box) return;
+      const activeAds = adsList.filter(a => a.enabled && (a.caption?.trim() || a.imageBase64));
+      if (selectedSet.size >= 20 && activeAds.length === 1) {
+        box.style.display = 'block';
+        box.innerText = 'Atenção: ' + selectedSet.size + ' grupos selecionados com apenas 1 anúncio ativo. Recomendamos ativar 3 ou mais anúncios variados para reduzir risco de bloqueio.';
+      } else {
+        box.style.display = 'none';
+      }
+    }
+
+    function readSafetyInputs() {
+      const numVal = (id, fallback) => {
+        const el = document.getElementById(id);
+        const v = el ? parseInt(el.value, 10) : NaN;
+        return Number.isFinite(v) ? v : fallback;
+      };
+      return {
+        minDelaySec: Math.max(15, numVal('minDelayInput', 25)),
+        maxDelaySec: Math.max(15, numVal('maxDelayInput', 55)),
+        batchSize: Math.max(0, numVal('batchSizeInput', 15)),
+        batchPauseMinSec: Math.max(30, numVal('batchPauseMinInput', 180)),
+        batchPauseMaxSec: Math.max(30, numVal('batchPauseMaxInput', 300)),
+        maxPerHour: Math.max(0, numVal('maxPerHourInput', 45)),
+        maxPerDay: Math.max(0, numVal('maxPerDayInput', 180)),
+        groupCooldownHours: Math.max(0, numVal('groupCooldownInput', 3)),
+        simulateTyping: document.getElementById('typingCheck').checked,
+        shuffleGroups: document.getElementById('shuffleCheck').checked,
+        respectHumanHours: document.getElementById('humanHoursCheck')?.checked !== false,
+        rotationMode: document.getElementById('rotationModeSelect').value,
+      };
+    }
+
+    async function saveAllSettings() {
+      updateAdVarietyWarning();
+      if (isPreviewMode) return;
+      const s = readSafetyInputs();
       await fetch('/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           selectedGroups: Array.from(selectedSet),
           hiddenGroups: Array.from(hiddenSet),
-          minDelaySec,
-          maxDelaySec,
-          simulateTyping,
-          shuffleGroups,
-          rotationMode
+          ...s
         })
       }).catch(() => {});
     }
 
     async function startBroadcast() {
-      for (const hid of hiddenSet) {
-        selectedSet.delete(hid);
+      if (isPreviewMode) {
+        alert('Modo de visualização local ativo. Publique na VPS para disparar.');
+        return;
       }
+      for (const hid of hiddenSet) selectedSet.delete(hid);
       if (selectedSet.size === 0) {
-        alert('Selecione pelo menos 1 grupo ativo na lista!');
+        alert('Selecione pelo menos 1 grupo ativo na lista.');
         return;
       }
       const activeAds = adsList.filter(a => a.enabled && (a.caption?.trim() || a.imageBase64));
       if (activeAds.length === 0) {
-        alert('Preencha e ative pelo menos 1 anúncio com foto ou texto para disparar!');
+        alert('Ative pelo menos 1 anúncio com imagem ou legenda.');
         return;
       }
 
-      const minDelaySec = parseInt(document.getElementById('minDelayInput').value, 10) || 15;
-      const maxDelaySec = parseInt(document.getElementById('maxDelayInput').value, 10) || 30;
-      const simulateTyping = document.getElementById('typingCheck').checked;
-      const shuffleGroups = document.getElementById('shuffleCheck').checked;
-      const rotationMode = document.getElementById('rotationModeSelect').value;
-
+      const s = readSafetyInputs();
       const btn = document.getElementById('startBtn');
       btn.disabled = true;
 
@@ -3092,11 +3795,7 @@ app.get(["/", "/qr"], async (req, res) => {
             ads: adsList,
             selectedGroups: Array.from(selectedSet),
             hiddenGroups: Array.from(hiddenSet),
-            minDelaySec,
-            maxDelaySec,
-            simulateTyping,
-            shuffleGroups,
-            rotationMode
+            ...s
           })
         });
         const data = await res.json();
@@ -3112,32 +3811,77 @@ app.get(["/", "/qr"], async (req, res) => {
       }
     }
 
-    async function togglePauseBroadcast() {
+    async function resumePendingBroadcast() {
+      if (isPreviewMode) return;
       try {
-        const res = await fetch('/broadcast/pause', { method: 'POST' });
+        const res = await fetch('/broadcast/resume-pending', { method: 'POST' });
         const data = await res.json();
+        if (!data.success) alert('Erro: ' + (data.error || 'Não foi possível retomar'));
         pollStatus();
       } catch (e) {
-        alert('Erro ao pausar/retomar disparo.');
+        alert('Erro ao retomar fila pendente.');
       }
     }
 
+    async function togglePauseBroadcast() {
+      if (isPreviewMode) return;
+      await fetch('/broadcast/pause', { method: 'POST' }).catch(() => {});
+      pollStatus();
+    }
+
     async function stopBroadcast() {
-      await fetch('/broadcast/stop', { method: 'POST' });
+      if (isPreviewMode) return;
+      await fetch('/broadcast/stop', { method: 'POST' }).catch(() => {});
       pollStatus();
     }
 
     async function resetSession() {
+      if (isPreviewMode) return;
       if (!confirm('Desconectar o WhatsApp atual e gerar novo QR Code?')) return;
       await fetch('/reset', { method: 'POST' });
       setTimeout(pollStatus, 1200);
     }
 
-    let initialDataLoaded = false;
-    let isPollingStatus = false;
+    function initPreviewDemo() {
+      document.getElementById('previewModeBanner').style.display = 'block';
+      document.getElementById('statusPill').className = 'status-pill connected';
+      document.getElementById('statusPillText').innerText = 'Conectado · +55 11 93008-9729';
+      document.getElementById('accountSubtitle').innerText = 'Cledson · Prévia Local';
+      document.getElementById('qrSection').style.display = 'none';
+      document.getElementById('appSection').style.display = 'grid';
+
+      adsList = [
+        { id: 'ad_1', name: 'iPhone 17E 256GB', enabled: true, caption: 'iPhone 17E 256GB\\nNovo, lacrado com garantia Apple 1 ano.\\nPronta entrega em loja física.', imageBase64: null },
+        { id: 'ad_2', name: 'iPhone 16 Pro Max', enabled: true, caption: 'iPhone 16 Pro Max 256GB\\nParcelamos em até 18x no cartão.\\nAceitamos seu usado na troca.', imageBase64: null },
+        { id: 'ad_3', name: 'iPad 10ª Geração', enabled: false, caption: 'iPad 10ª Geração 64GB lacrado.', imageBase64: null },
+      ];
+      allGroups = [
+        { id: '1@g.us', subject: 'Classificados do Bairro Alto do Ipiranga', size: 435 },
+        { id: '2@g.us', subject: 'Easy Ipiranga Negócios', size: 327 },
+        { id: '3@g.us', subject: 'Vendas e Desapego Dez Ipiranga I e II', size: 765 },
+        { id: '4@g.us', subject: 'Desapego e Doação Heliópolis', size: 430 },
+        { id: '5@g.us', subject: 'iFindz - Produtos Apple', size: 81 },
+      ];
+      selectedSet = new Set(['1@g.us', '2@g.us', '3@g.us']);
+      leadsRankingData = [
+        { jid: '4@g.us', subject: 'Desapego e Doação Heliópolis', size: 430, uniqueLeads: 0, sendsCount: 6 },
+        { jid: '2@g.us', subject: 'Easy Ipiranga Negócios', size: 327, uniqueLeads: 2, sendsCount: 5 },
+        { jid: '1@g.us', subject: 'Classificados do Bairro Alto do Ipiranga', size: 435, uniqueLeads: 7, sendsCount: 5 },
+        { jid: '3@g.us', subject: 'Vendas e Desapego Dez Ipiranga I e II', size: 765, uniqueLeads: 11, sendsCount: 6 },
+      ];
+      document.getElementById('leadsTotalPill').innerText = 'Clientes rastreados: 20';
+      document.getElementById('leadsZeroPill').innerText = 'Ativos com 0 chamados: 1';
+      document.getElementById('leadsBestPill').innerText = 'Melhor grupo: Vendas e Desapego Dez Ipiranga (11)';
+      document.getElementById('meterHour').innerText = '1h: 12 / 45';
+      document.getElementById('meterDay').innerText = '24h: 48 / 180';
+
+      renderTabs(true);
+      updateGalleryBadge();
+      renderGroups();
+    }
 
     async function pollStatus() {
-      if (isPollingStatus) return;
+      if (isPreviewMode || isPollingStatus) return;
       isPollingStatus = true;
       try {
         const url = '/status?t=' + Date.now() + (!initialDataLoaded ? '&init=1' : '');
@@ -3145,6 +3889,7 @@ app.get(["/", "/qr"], async (req, res) => {
         const data = await res.json();
 
         const pill = document.getElementById('statusPill');
+        const pillText = document.getElementById('statusPillText');
         const sub = document.getElementById('accountSubtitle');
         const qrSec = document.getElementById('qrSection');
         const appSec = document.getElementById('appSection');
@@ -3152,19 +3897,15 @@ app.get(["/", "/qr"], async (req, res) => {
 
         if (data.status === 'CONNECTED') {
           pill.className = 'status-pill connected';
-          pill.innerHTML = '🟢 Conectado: +' + (data.user || '');
-          sub.innerText = (data.name || 'Cledson') + ' • Sessão Ativa na VPS';
+          pillText.innerText = 'Conectado · +' + (data.user || '');
+          sub.innerText = (data.name || 'Cledson') + ' · Sessão ativa';
           qrSec.style.display = 'none';
-          
-          // Respeita a aba atual que o usuário está navegando (Disparador ou Banco de Anúncios)
+
           const galeriaSec = document.getElementById('galeriaSection');
-          if (currentMainView === 'disparo') {
-            appSec.style.display = 'grid';
-            if (galeriaSec) galeriaSec.style.display = 'none';
-          } else {
-            appSec.style.display = 'none';
-            if (galeriaSec) galeriaSec.style.display = 'block';
-          }
+          const retornoSec = document.getElementById('retornoSection');
+          appSec.style.display = currentMainView === 'disparo' ? 'grid' : 'none';
+          if (galeriaSec) galeriaSec.style.display = currentMainView === 'galeria' ? 'block' : 'none';
+          if (retornoSec) retornoSec.style.display = currentMainView === 'retorno' ? 'block' : 'none';
 
           if (!initialDataLoaded && Array.isArray(data.ads)) {
             adsList = data.ads;
@@ -3173,26 +3914,26 @@ app.get(["/", "/qr"], async (req, res) => {
             updateGalleryBadge();
           }
           if (data.config) {
-            if (data.config.rotationMode) {
-              document.getElementById('rotationModeSelect').value = data.config.rotationMode;
-            }
-            if (typeof data.config.minDelaySec === 'number') {
-              document.getElementById('minDelayInput').value = data.config.minDelaySec;
-            }
-            if (typeof data.config.maxDelaySec === 'number') {
-              document.getElementById('maxDelayInput').value = data.config.maxDelaySec;
-            }
-            if (typeof data.config.simulateTyping === 'boolean') {
-              document.getElementById('typingCheck').checked = data.config.simulateTyping;
-            }
-            if (typeof data.config.shuffleGroups === 'boolean') {
-              document.getElementById('shuffleCheck').checked = data.config.shuffleGroups;
-            }
+            const setVal = (id, val) => { const el = document.getElementById(id); if (el && typeof val === 'number') el.value = val; };
+            if (data.config.rotationMode) document.getElementById('rotationModeSelect').value = data.config.rotationMode;
+            setVal('minDelayInput', data.config.minDelaySec);
+            setVal('maxDelayInput', data.config.maxDelaySec);
+            setVal('batchSizeInput', data.config.batchSize);
+            setVal('batchPauseMinInput', data.config.batchPauseMinSec);
+            setVal('batchPauseMaxInput', data.config.batchPauseMaxSec);
+            setVal('maxPerHourInput', data.config.maxPerHour);
+            setVal('maxPerDayInput', data.config.maxPerDay);
+            setVal('groupCooldownInput', data.config.groupCooldownHours);
+            if (typeof data.config.simulateTyping === 'boolean') document.getElementById('typingCheck').checked = data.config.simulateTyping;
+            if (typeof data.config.shuffleGroups === 'boolean') document.getElementById('shuffleCheck').checked = data.config.shuffleGroups;
+            if (typeof data.config.respectHumanHours === 'boolean' && document.getElementById('humanHoursCheck')) document.getElementById('humanHoursCheck').checked = data.config.respectHumanHours;
           }
           if (!groupsLoadedOnce) loadGroups(false);
+          updateAdVarietyWarning();
         } else {
-          pill.className = 'status-pill wait';
-          pill.innerHTML = '📲 Conectar via QR Code';
+          pill.className = 'status-pill';
+          pillText.innerText = 'Aguardando conexão';
+          sub.innerText = 'Escaneie o QR Code para iniciar';
           qrSec.style.display = 'block';
           appSec.style.display = 'none';
           if (data.hasQr && data.qrCodeDataUrl) {
@@ -3202,9 +3943,41 @@ app.get(["/", "/qr"], async (req, res) => {
           }
         }
 
+        const alertBanner = document.getElementById('accountAlertBanner');
+        if (alertBanner) {
+          if (data.accountAlert && data.accountAlert.message) {
+            alertBanner.style.display = 'block';
+            alertBanner.className = 'alert-banner';
+            alertBanner.innerText = 'Alerta de proteção: ' + data.accountAlert.message;
+          } else if (data.campaign && data.campaign.safetyReason) {
+            alertBanner.style.display = 'block';
+            alertBanner.className = 'alert-banner warn';
+            alertBanner.innerText = 'Pausa de segurança: ' + data.campaign.safetyReason;
+          } else {
+            alertBanner.style.display = 'none';
+          }
+        }
+
+        if (data.safety) {
+          const s = data.safety;
+          const mHour = document.getElementById('meterHour');
+          const mDay = document.getElementById('meterDay');
+          if (mHour) {
+            const capH = s.maxPerHour > 0 ? s.maxPerHour : 'livre';
+            mHour.innerText = '1h: ' + (s.lastHourCount || 0) + ' / ' + capH;
+            mHour.className = 'safety-pill' + (s.maxPerHour > 0 && s.lastHourCount >= s.maxPerHour ? ' danger' : (s.maxPerHour > 0 && s.lastHourCount >= s.maxPerHour * 0.8 ? ' warn' : ''));
+          }
+          if (mDay) {
+            const capD = s.maxPerDay > 0 ? s.maxPerDay : 'livre';
+            mDay.innerText = '24h: ' + (s.last24hCount || 0) + ' / ' + capD;
+            mDay.className = 'safety-pill' + (s.maxPerDay > 0 && s.last24hCount >= s.maxPerDay ? ' danger' : (s.maxPerDay > 0 && s.last24hCount >= s.maxPerDay * 0.8 ? ' warn' : ''));
+          }
+        }
+
         if (data.campaign) {
           const c = data.campaign;
           const startBtn = document.getElementById('startBtn');
+          const resumePendingBtn = document.getElementById('resumePendingBtn');
           const pauseBtn = document.getElementById('pauseBtn');
           const stopBtn = document.getElementById('stopBtn');
           const counters = document.getElementById('campaignCounters');
@@ -3214,31 +3987,25 @@ app.get(["/", "/qr"], async (req, res) => {
 
           startBtn.disabled = c.isRunning || c.hasPending;
           stopBtn.style.display = (c.isRunning || c.hasPending) ? 'block' : 'none';
-          
+          stopBtn.innerText = (!c.isRunning && c.hasPending) ? 'Descartar Fila' : 'Parar Disparo';
+          if (resumePendingBtn) resumePendingBtn.style.display = (!c.isRunning && c.hasPending) ? 'block' : 'none';
+
           if (pauseBtn) {
             pauseBtn.style.display = c.isRunning ? 'block' : 'none';
-            if (c.isPaused) {
-              pauseBtn.innerHTML = '▶️ Retomar Disparo';
-              pauseBtn.style.background = 'var(--green)';
-              pauseBtn.style.color = '#0b141a';
-            } else {
-              pauseBtn.innerHTML = '⏸️ Pausar Disparo';
-              pauseBtn.style.background = 'var(--warn)';
-              pauseBtn.style.color = '#0b141a';
-            }
+            pauseBtn.innerText = c.isPaused ? 'Retomar Disparo' : 'Pausar Disparo';
+            pauseBtn.className = c.isPaused ? 'btn btn-green' : 'btn btn-amber';
           }
 
           const doneCount = (c.sentCount || 0) + (c.failedCount || 0) + (c.skippedCount || 0);
           const pct = c.totalGroups > 0 ? Math.round((doneCount / c.totalGroups) * 100) : 0;
           bar.style.width = pct + '%';
-          const skipSuffix = (c.skippedCount || 0) > 0 ? \` • \${c.skippedCount} fechados pulados\` : '';
-          counters.innerText = \`\${c.sentCount || 0} / \${c.totalGroups || 0} submetidos ao WhatsApp\${skipSuffix}\`;
+          const skipSuffix = (c.skippedCount || 0) > 0 ? \` · \${c.skippedCount} pulados\` : '';
+          counters.innerText = \`\${c.sentCount || 0} / \${c.totalGroups || 0}\${skipSuffix}\`;
           const d = data.delivery || {};
-          statusTxt.innerText = (c.safetyReason || c.statusText || 'Pronto.') +
-            '\\nRecebimento em pelo menos um destinatário: ' + (d.confirmed || 0) +
-            ' • Sem confirmação: ' + (d.unconfirmed || 0) +
-            ' • Erros informados pelo WhatsApp: ' + (d.rejected || 0) +
-            '\\nEm grupos, uma confirmação não significa que todos receberam. Envios anteriores à atualização não têm rastreamento.';
+          statusTxt.innerText = (c.safetyReason || c.statusText || 'Pronto para disparar.') +
+            '\\nRecebimento confirmado: ' + (d.confirmed || 0) +
+            ' · Pendente: ' + (d.unconfirmed || 0) +
+            ' · Rejeitados: ' + (d.rejected || 0);
 
           if (Array.isArray(c.logs) && c.logs.length > 0) {
             logsBox.innerHTML = c.logs.map(l => \`
@@ -3255,8 +4022,12 @@ app.get(["/", "/qr"], async (req, res) => {
       }
     }
 
-    pollStatus();
-    setInterval(pollStatus, 2000);
+    if (isPreviewMode) {
+      initPreviewDemo();
+    } else {
+      pollStatus();
+      setInterval(pollStatus, 2000);
+    }
   </script>
 </body>
 </html>`);

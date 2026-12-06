@@ -122,7 +122,7 @@ test('rethrows connection errors so broadcast can wait for reconnect instead of 
   );
 });
 
-test('falls back to cached closed state on transient rate-limit (429), fails open if cached open', async () => {
+test('falls back to cached closed state on transient rate-limit (429), surfaces rateLimited flag', async () => {
   const err429 = Object.assign(new Error('rate-overlimit'), { data: 429 });
   const closedCached = await checkGroupSendPermission({
     socket: { user: me, groupMetadata: async () => { throw err429; } },
@@ -131,6 +131,7 @@ test('falls back to cached closed state on transient rate-limit (429), fails ope
   });
   assert.equal(closedCached.allowed, false);
   assert.equal(closedCached.code, 'GROUP_CLOSED_CACHED');
+  assert.equal(closedCached.rateLimited, true);
 
   const openCached = await checkGroupSendPermission({
     socket: { user: me, groupMetadata: async () => { throw err429; } },
@@ -138,6 +139,39 @@ test('falls back to cached closed state on transient rate-limit (429), fails ope
     cachedGroup: { id: '123@g.us', announce: false },
   });
   assert.equal(openCached.allowed, true);
+  assert.equal(openCached.rateLimited, true);
+});
+
+test('reuses freshMeta without firing duplicate groupMetadata IQ and populates cache when live fetch happens', async () => {
+  let metaCalls = 0;
+  const socket = {
+    user: me,
+    groupMetadata: async () => {
+      metaCalls++;
+      return { id: '123@g.us', announce: false, participants: [] };
+    },
+  };
+
+  // Fresh metadata provided -> 0 network calls
+  const resFresh = await checkGroupSendPermission({
+    socket,
+    jid: '123@g.us',
+    freshMeta: { id: '123@g.us', announce: true, participants: [] },
+  });
+  assert.equal(resFresh.allowed, false);
+  assert.equal(resFresh.code, 'GROUP_CLOSED');
+  assert.equal(metaCalls, 0);
+
+  // No fresh metadata -> 1 network call + callback invoked
+  let cachedId = null;
+  const resLive = await checkGroupSendPermission({
+    socket,
+    jid: '123@g.us',
+    onMetadataFetched: (id) => { cachedId = id; },
+  });
+  assert.equal(resLive.allowed, true);
+  assert.equal(metaCalls, 1);
+  assert.equal(cachedId, '123@g.us');
 });
 
 test('always allows non-group direct chats', async () => {

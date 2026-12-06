@@ -51,14 +51,14 @@ test('three old unconfirmed group messages are visible to safety gate',t=>{
   assert.equal(store.summary('camp_1').overdue,3);
   store.receipt(msg().key,{userJid:'a',receiptTimestamp:123});assert.equal(store.summary('camp_1').overdue,2);
 });
-test('relay sees durable payload before sending and refreshes device discovery',async t=>{
-  const {store}=setup(t);let calls=0,prepared=false;
+test('relay sees durable payload before sending and uses standard caches by default',async t=>{
+  const {store}=setup(t);let calls=0;
   const socket={relayMessage:async(jid,content,options)=>{
-    calls++;assert.equal(prepared,true);assert.ok(store.get({remoteJid:jid,id:options.messageId}));
-    assert.equal(options.useUserDevicesCache,false);assert.equal(options.useCachedGroupMetadata,false);
+    calls++;assert.ok(store.get({remoteJid:jid,id:options.messageId}));
+    assert.equal(options.useUserDevicesCache,true);assert.equal(options.useCachedGroupMetadata,true);
     store.receipt({remoteJid:jid,id:options.messageId},{userJid:'a',receiptTimestamp:123});
   }};
-  const args={store,socket,jid:'123@g.us',content:{},campaign:'camp_1',generate:async()=>msg(),prepareGroup:async()=>{prepared=true;}};
+  const args={store,socket,jid:'123@g.us',content:{},campaign:'camp_1',generate:async()=>msg()};
   await reliableSend(args);await reliableSend(args);assert.equal(calls,1);
   assert.equal(store.summary('camp_1').confirmed,1);
 });

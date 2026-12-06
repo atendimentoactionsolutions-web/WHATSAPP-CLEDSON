@@ -61,17 +61,35 @@ export function isGroupAccessDeniedError(err) {
   );
 }
 
-export async function checkGroupSendPermission({ socket, jid, cachedGroup = null, isConnectionError = null }) {
+export function isRateLimitError(err) {
+  if (!err) return false;
+  const status = Number(err.data ?? err.status ?? err.output?.statusCode ?? 0);
+  if (status === 429) return true;
+  const msg = String(err.message || err || '').toLowerCase();
+  return msg.includes('rate-overlimit') || msg.includes('rate limit') || msg.includes('too many requests');
+}
+
+export async function checkGroupSendPermission({
+  socket,
+  jid,
+  cachedGroup = null,
+  freshMeta = null,
+  onMetadataFetched = null,
+  isConnectionError = null,
+}) {
   if (!jid || !String(jid).endsWith('@g.us')) {
-    return { allowed: true, code: null, reason: null, meta: null };
+    return { allowed: true, code: null, reason: null, meta: null, rateLimited: false };
   }
 
   const me = socket?.user || socket?.authState?.creds?.me || null;
-  let meta = null;
+  let meta = freshMeta && typeof freshMeta === 'object' ? freshMeta : null;
 
-  if (socket && typeof socket.groupMetadata === 'function') {
+  if (!meta && socket && typeof socket.groupMetadata === 'function') {
     try {
       meta = await socket.groupMetadata(jid);
+      if (meta && typeof onMetadataFetched === 'function') {
+        try { onMetadataFetched(jid, meta); } catch {}
+      }
     } catch (err) {
       if (isGroupAccessDeniedError(err)) {
         return {
@@ -79,11 +97,13 @@ export async function checkGroupSendPermission({ socket, jid, cachedGroup = null
           code: 'GROUP_FORBIDDEN',
           reason: 'Sem permissão ou fora do grupo — pulado (não será reenviado)',
           meta: null,
+          rateLimited: false,
         };
       }
       if (typeof isConnectionError === 'function' && isConnectionError(err)) {
         throw err;
       }
+      const rateLimited = isRateLimitError(err);
       // Transient metadata failure (e.g. 429): use cached announce flag if known closed
       if (cachedGroup?.announce === true) {
         return {
@@ -91,16 +111,18 @@ export async function checkGroupSendPermission({ socket, jid, cachedGroup = null
           code: 'GROUP_CLOSED_CACHED',
           reason: 'Grupo fechado (somente admins) — pulado (não será reenviado)',
           meta: null,
+          rateLimited,
         };
       }
-      return { allowed: true, code: null, reason: null, meta: null };
+      return { allowed: true, code: rateLimited ? 'RATE_LIMITED' : null, reason: null, meta: null, rateLimited };
     }
-  } else if (cachedGroup?.announce === true) {
+  } else if (!meta && cachedGroup?.announce === true) {
     return {
       allowed: false,
       code: 'GROUP_CLOSED_CACHED',
       reason: 'Grupo fechado (somente admins) — pulado (não será reenviado)',
       meta: null,
+      rateLimited: false,
     };
   }
 
@@ -111,8 +133,9 @@ export async function checkGroupSendPermission({ socket, jid, cachedGroup = null
       code: 'GROUP_CLOSED',
       reason: 'Grupo fechado (somente admins) — pulado (não será reenviado)',
       meta,
+      rateLimited: false,
     };
   }
 
-  return { allowed: true, code: null, reason: null, meta };
+  return { allowed: true, code: null, reason: null, meta, rateLimited: false };
 }

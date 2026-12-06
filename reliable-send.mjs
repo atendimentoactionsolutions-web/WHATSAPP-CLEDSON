@@ -1,6 +1,18 @@
 // Persist the exact protobuf BEFORE relaying it. A failed relay is ambiguous:
 // do not create a second message ID and blindly resend it to the whole group.
-export async function reliableSend({ socket, store, jid, content, campaign, generate, prepareGroup }) {
+// Uses WhatsApp/Baileys standard device & group metadata caches by default to
+// avoid redundant usync/groupMetadata/sender-key storms that trigger rate limits.
+export async function reliableSend({
+  socket,
+  store,
+  jid,
+  content,
+  campaign,
+  generate,
+  prepareGroup = null,
+  useUserDevicesCache = true,
+  useCachedGroupMetadata = true,
+}) {
   const prior = store.findCampaignMessage(campaign, jid);
   if (prior?.submitted) return prior;
   if (prior) {
@@ -17,11 +29,11 @@ export async function reliableSend({ socket, store, jid, content, campaign, gene
     throw error;
   }
   try {
-    if (jid.endsWith('@g.us')) await prepareGroup(jid);
+    if (jid.endsWith('@g.us') && typeof prepareGroup === 'function') await prepareGroup(jid);
     await socket.relayMessage(jid, msg.message, {
       messageId: msg.key.id,
-      useUserDevicesCache: false,
-      useCachedGroupMetadata: false,
+      useUserDevicesCache,
+      useCachedGroupMetadata,
     });
     store.submitted(msg.key);
     return msg;
@@ -30,6 +42,7 @@ export async function reliableSend({ socket, store, jid, content, campaign, gene
     const error = new Error('Envio sem confirmação; não reenviado automaticamente para evitar duplicação.', { cause });
     error.deliveryUncertain = true;
     error.messageKey = msg.key;
+    error.originalError = cause;
     throw error;
   }
 }
